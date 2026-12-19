@@ -1,7 +1,7 @@
 {
   "name": "Wiktionary Audio Downloader",
-  "description": "Download Wiktionary pronunciation audio. Save the original file or convert to WAV locally with FFmpeg.wasm.",
-  "version": "1.5.0",
+  "description": "Download Wiktionary pronunciation audio. Save the original file or convert to WAV or FLAC locally with FFmpeg.wasm.",
+  "version": "2.0.0",
   "manifest_version": 3,
   "minimum_chrome_version": "109",
   "homepage_url": "https://github.com/jhnwnstd/wiktionary-audio-extension-chrome",

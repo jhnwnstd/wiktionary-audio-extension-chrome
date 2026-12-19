@@ -18,22 +18,48 @@ const waterFixture = fs.readFileSync(
 const WATER_URL = 'https://en.wiktionary.org/wiki/water';
 
 /**
- * A mono 16-bit PCM WAV of a 440 Hz tone: real audio for FFmpeg to convert
+ * A 16-bit PCM WAV of a 440 Hz tone: real audio for FFmpeg to convert
  * without touching the network.
  * @param {number} seconds
  * @param {number} rate
+ * @param {number} [channels]
  */
-function toneWav(seconds, rate) {
+function toneWav(seconds, rate, channels = 1) {
   const n = Math.round(seconds * rate);
-  const b = Buffer.alloc(44 + n * 2);
-  b.write('RIFF', 0); b.writeUInt32LE(36 + n * 2, 4); b.write('WAVEfmt ', 8);
-  b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
-  b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate * 2, 28); b.writeUInt16LE(2, 32);
-  b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(n * 2, 40);
+  const block = 2 * channels;
+  const b = Buffer.alloc(44 + n * block);
+  b.write('RIFF', 0); b.writeUInt32LE(36 + n * block, 4); b.write('WAVEfmt ', 8);
+  b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(channels, 22);
+  b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate * block, 28); b.writeUInt16LE(block, 32);
+  b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(n * block, 40);
   for (let i = 0; i < n; i++) {
-    b.writeInt16LE(Math.round(8000 * Math.sin((2 * Math.PI * 440 * i) / rate)), 44 + i * 2);
+    const s = Math.round(8000 * Math.sin((2 * Math.PI * 440 * i) / rate));
+    for (let c = 0; c < channels; c++) b.writeInt16LE(s, 44 + i * block + c * 2);
   }
   return b;
+}
+
+/**
+ * Container, channel count, sample rate and bit depth of a WAV or FLAC file.
+ * @param {Buffer} buf
+ */
+function audioHeader(buf) {
+  const magic = buf.toString('latin1', 0, 4);
+  if (magic === 'RIFF') {
+    return { container: 'wav', channels: buf.readUInt16LE(22), rate: buf.readUInt32LE(24), bits: buf.readUInt16LE(34) };
+  }
+  if (magic === 'fLaC') {
+    // STREAMINFO body starts at 8; after 10 bytes of block and frame sizes
+    // come 20 bits of sample rate, 3 of channels - 1, 5 of bits - 1.
+    const o = 18;
+    return {
+      container: 'flac',
+      channels: ((buf[o + 2] >> 1) & 7) + 1,
+      rate: (buf[o] << 12) | (buf[o + 1] << 4) | (buf[o + 2] >> 4),
+      bits: (((buf[o + 2] & 1) << 4) | (buf[o + 3] >> 4)) + 1,
+    };
+  }
+  return { container: magic, channels: 0, rate: 0, bits: 0 };
 }
 
 /**
@@ -873,6 +899,66 @@ test.describe('content script audio discovery', () => {
       { timeout: 5_000 },
     ).toBe('revoked');
   });
+
+  // Every non-default output setting, through the real vendored core. The
+  // default recipe is covered above. A WAV source converted to WAV gets a
+  // settings tag; to FLAC it keeps its plain name. Stereo sources show that
+  // "source" channels and rate pass through untouched.
+  const OUTPUT_CASES = [
+    { settings: { outputFormat: 'wav24', sampleRate: '48000', channels: '1' }, srcChannels: 1,
+      file: 'english_water_Speaker_24bit-48k-mono.wav', header: { container: 'wav', channels: 1, rate: 48000, bits: 24 } },
+    { settings: { outputFormat: 'flac', sampleRate: '48000', channels: '1' }, srcChannels: 1,
+      file: 'english_water_Speaker.flac', header: { container: 'flac', channels: 1, rate: 48000, bits: 16 } },
+    { settings: { outputFormat: 'wav16', sampleRate: '44100', channels: '1' }, srcChannels: 1,
+      file: 'english_water_Speaker_16bit-44.1k-mono.wav', header: { container: 'wav', channels: 1, rate: 44100, bits: 16 } },
+    { settings: { outputFormat: 'wav24', sampleRate: 'source', channels: 'source' }, srcChannels: 2,
+      file: 'english_water_Speaker_24bit.wav', header: { container: 'wav', channels: 2, rate: 8000, bits: 24 } },
+    { settings: { outputFormat: 'flac', sampleRate: 'source', channels: 'source' }, srcChannels: 2,
+      file: 'english_water_Speaker.flac', header: { container: 'flac', channels: 2, rate: 8000, bits: 16 } },
+  ];
+  for (const c of OUTPUT_CASES) {
+    const { outputFormat, sampleRate, channels } = c.settings;
+    test(`Convert output ${outputFormat} / ${sampleRate} / ${channels} from ${c.srcChannels}ch`, async () => {
+      test.setTimeout(90_000);
+      const AUDIO_URL = 'https://upload.wikimedia.org/x/LL-Q1860_%28eng%29-Speaker-water.wav';
+      await context.route(AUDIO_URL, (route) =>
+        route.fulfill({ status: 200, contentType: 'audio/wav', body: toneWav(1, 8000, c.srcChannels) })
+      );
+      await context.route('**/w/api.php**', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(actionApiResponse([
+            { title: 'File:LL-Q1860_(eng)-Speaker-water.wav', url: AUDIO_URL, mime: 'audio/wav' },
+          ])),
+        })
+      );
+
+      let [sw] = context.serviceWorkers();
+      if (!sw) sw = await context.waitForEvent('serviceworker');
+      await sw.evaluate(async (settings) => {
+        await chrome.storage.sync.set({ mode: 'convert', ...settings });
+        globalThis.__wadDownloads = [];
+        const orig = chrome.downloads.download;
+        chrome.downloads.download = async function (opts) {
+          const id = await orig.call(this, opts);
+          globalThis.__wadDownloads.push({ id, filename: opts.filename });
+          return id;
+        };
+      }, c.settings);
+
+      const page = await context.newPage();
+      await page.goto(WATER_URL);
+      const btn = page.getByTestId('wad-download').first();
+      await btn.click();
+      await expect(btn).toContainText(/Downloaded/, { timeout: 60_000 });
+
+      const [saved] = await sw.evaluate(() => globalThis.__wadDownloads);
+      expect(saved.filename).toBe(c.file);
+      const [item] = await sw.evaluate((id) => chrome.downloads.search({ id }), saved.id);
+      expect(audioHeader(fs.readFileSync(item.filename))).toEqual(c.header);
+    });
+  }
 
   test('renders nothing when no audio is discovered', async () => {
     await context.route('**/w/api.php**', (route) =>

@@ -1,6 +1,6 @@
 {
   "name": "wiktionary-audio-extension-chrome",
-  "version": "1.5.0",
+  "version": "2.0.0",
   "description": "Chrome extension (Manifest V3) that finds pronunciation audio on any Wiktionary page and lets you download the original file or convert it to WAV locally via FFmpeg.wasm. No servers, no remote code.",
   "scripts": {
     "lint": "eslint .",
@@ -27,7 +27,7 @@
   },
   "homepage": "https://github.com/jhnwnstd/wiktionary-audio-extension-chrome#readme",
   "devDependencies": {
-    "@playwright/test": "^1.60.0",
+    "@playwright/test": "^1.66.1",
     "@types/node": "^25.9.1",
     "eslint": "^10.1.0",
     "globals": "^17.4.0",
