@@ -29,7 +29,7 @@ export function pathWithFolder(folder, filename) {
  */
 export function batchFolderName(hostname, title) {
   const match = typeof hostname === 'string'
-    ? hostname.match(/^([a-z0-9-]+)\.wiktionary\.org$/i)
+    ? hostname.match(/^([a-z0-9-]+)(?:\.m)?\.wiktionary\.org$/i)
     : null;
   const edition = match?.[1].toLowerCase() || 'wiktionary';
   return `Wiktionary-${edition}-${title || 'audio'}`;

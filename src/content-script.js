@@ -9,7 +9,8 @@
 // manifest's web_accessible_resources.
 
 (async () => {
-  const pageTitle = safeDecode(location.pathname.split('/wiki/')[1] ?? '');
+  const wikiIdx = location.pathname.indexOf('/wiki/');
+  const pageTitle = wikiIdx === -1 ? '' : safeDecode(location.pathname.slice(wikiIdx + 6));
   if (!pageTitle) return;
 
   const base = chrome.runtime.getURL('');

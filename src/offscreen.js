@@ -1,8 +1,9 @@
 // offscreen.js: FFmpeg.wasm audio conversion (MV3 module, CSP safe).
 
-import { PER_FILE_MAX_BYTES, OUTPUT_MAX_BYTES } from "./shared/limits.mjs";
+import { OUTPUT_MAX_BYTES } from "./shared/limits.mjs";
 import { isAllowedAudioUrl } from "./shared/audio-allowlist.mjs";
-import { isAudioContentType } from "./shared/content-type.mjs";
+import { fetchValidatedAudio } from "./shared/fetch-audio.mjs";
+import { sanitizeFilename } from "./shared/sanitize-filename.mjs";
 import { createBlobRegistry } from "./shared/blob-registry.mjs";
 import { FFmpeg } from "./vendor/ffmpeg/ffmpeg.mjs";
 
@@ -33,10 +34,11 @@ async function loadFFmpeg() {
     log('[Offscreen] Loading FFmpeg...');
     const start = Date.now();
 
+    let loadTimer;
     try {
-      const timeout = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('FFmpeg load timeout (60s)')), 60000)
-      );
+      const timeout = new Promise((_, reject) => {
+        loadTimer = setTimeout(() => reject(new Error('FFmpeg load timeout (60s)')), 60000);
+      });
       await Promise.race([ffmpeg.load({ coreURL, wasmURL }), timeout]);
 
       loaded = true;
@@ -53,6 +55,8 @@ async function loadFFmpeg() {
       loaded = false;
       loadPromise = null;
       throw error;
+    } finally {
+      clearTimeout(loadTimer);
     }
   })();
 
@@ -79,7 +83,12 @@ async function runTranscode(inName, outName) {
     '-y', outName,
   ];
   log('[Offscreen] ffmpeg', args.join(' '));
-  await ffmpeg.exec(args);
+  const exitCode = await ffmpeg.exec(args);
+  // ffmpeg.exec resolves with the process exit code (0 = ok) rather than
+  // rejecting on failure; ignoring it can surface partial/empty output as ok.
+  if (exitCode !== 0) {
+    throw new Error(`FFmpeg exited with code ${exitCode}`);
+  }
 }
 
 // Serialize TRANSCODE: FFmpeg's in-memory FS is shared, so concurrent
@@ -113,8 +122,12 @@ chrome.runtime.onConnect.addListener(port => {
   // (transcode/prewarm) short-circuit cleanly instead of leaving an
   // unhandled rejection.
   let portAlive = true;
+  /** @type {Set<AbortController>} */
+  const portFetchControllers = new Set();
   port.onDisconnect.addListener(() => {
     portAlive = false;
+    for (const c of portFetchControllers) c.abort();
+    portFetchControllers.clear();
     log('[Offscreen] Port disconnected');
   });
   /** @param {object} msg @returns {boolean} */
@@ -142,7 +155,7 @@ chrome.runtime.onConnect.addListener(port => {
 
     if (msg?.type === 'REVOKE_BLOB') {
       const url = msg.blobUrl;
-      if (typeof url === 'string') {
+      if (typeof url === 'string' && url.startsWith('blob:')) {
         try { URL.revokeObjectURL(url); } catch { /* already gone */ }
         blobRegistry.unregister(url);
       }
@@ -161,36 +174,28 @@ chrome.runtime.onConnect.addListener(port => {
       return;
     }
 
+    // Use fixed MEMFS names so no external/user-derived string ever enters
+    // ffmpeg's CLI argument list (eliminates flag/protocol/path edge cases).
     const inName = 'in.bin';
-    const outName = (outBase || 'audio') + '.wav';
+    const outName = 'out.wav';
+    const safeOutFilename = sanitizeFilename(`${outBase || 'audio'}.wav`);
 
     await serializeTranscode(async () => {
+      if (!portAlive) return;
+      const fetchController = new AbortController();
+      portFetchControllers.add(fetchController);
       try {
         // Fetch concurrently with FFmpeg load. The fetch typically lands
         // on Chrome's HTTP cache from the SW prefetch (no network round
         // trip); falls back to a fresh network fetch on cache miss. Per-
-        // file caps apply either way.
-        const fetchBytes = (async () => {
-          log('[Offscreen] Fetching:', srcUrl.substring(0, 60));
-          // Allow internal Wikimedia redirects; enforce allowlist + audio
-          // Content-Type on the final response so a redirect chain can't
-          // sneak in non-audio.
-          const response = await fetch(srcUrl, { credentials: 'omit' });
-          if (!response.ok) throw new Error(`Fetch failed: ${response.status}`);
-          if (!isAllowedAudioUrl(response.url)) throw new Error('redirect outside allowlist');
-          if (!isAudioContentType(response.headers.get('Content-Type'))) {
-            throw new Error('non-audio Content-Type');
-          }
-          // Number.isFinite filters NaN/Infinity from a malformed header.
-          const declared = parseInt(response.headers.get('Content-Length') || '0', 10);
-          if (Number.isFinite(declared) && declared > PER_FILE_MAX_BYTES) throw new Error('declared size over limit');
-          const bytes = new Uint8Array(await response.arrayBuffer());
-          if (!bytes.length) throw new Error('Empty audio data');
-          if (bytes.length > PER_FILE_MAX_BYTES) throw new Error('input over limit');
-          return bytes;
-        })();
-
-        const [audioBytes] = await Promise.all([fetchBytes, loadFFmpeg()]);
+        // file caps and timeouts apply via the shared helper.
+        log('[Offscreen] Fetching:', srcUrl.substring(0, 60));
+        const [audioBuffer] = await Promise.all([
+          fetchValidatedAudio(srcUrl, { signal: fetchController.signal }),
+          loadFFmpeg(),
+        ]);
+        if (!portAlive) return;
+        const audioBytes = new Uint8Array(audioBuffer);
         await ffmpeg.writeFile(inName, audioBytes);
         await runTranscode(inName, outName);
 
@@ -199,6 +204,11 @@ chrome.runtime.onConnect.addListener(port => {
         // return a sub-view of HEAPU8, and Blob([out]) ships the view.
         const outBytes = out.byteLength;
         log('[Offscreen] Converted:', outBytes, 'bytes');
+        if (!outBytes) {
+          await cleanupFiles(inName, outName);
+          safePost({ ok: false, error: 'empty output' });
+          return;
+        }
         // Final DoS guard if `-t 120` didn't bound output.
         if (outBytes > OUTPUT_MAX_BYTES) {
           await cleanupFiles(inName, outName);
@@ -226,7 +236,7 @@ chrome.runtime.onConnect.addListener(port => {
         }
         const posted = safePost({
           ok: true,
-          filename: outName,
+          filename: safeOutFilename,
           blobUrl,
           byteLength: outBytes,
         });
@@ -240,6 +250,9 @@ chrome.runtime.onConnect.addListener(port => {
         logError('[Offscreen] Transcode error:', message);
         await cleanupFiles(inName, outName);
         safePost({ ok: false, error: message });
+      } finally {
+        fetchController.abort();
+        portFetchControllers.delete(fetchController);
       }
     });
   });

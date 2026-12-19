@@ -25,6 +25,8 @@ import {
 } from '../../src/shared/sanitize-filename.mjs';
 import { pathWithFolder, batchFolderName } from '../../src/shared/paths.mjs';
 import { ByteBoundedCache } from '../../src/shared/byte-bounded-cache.mjs';
+import { arrayBufferToBase64 } from '../../src/shared/base64.mjs';
+import { fetchValidatedAudio } from '../../src/shared/fetch-audio.mjs';
 import { i18n, pickLocale, translations } from '../../src/shared/i18n.mjs';
 import {
   parseAudioFilename, friendlyAudioFilename, humanReadableName,
@@ -58,17 +60,6 @@ function extractTitle(pathname) {
   catch { return ''; }
 }
 function detectLang(hostname) { return pickLocale(hostname); }
-
-// arrayBufferToBase64 is private to background.js (chunked btoa for the
-// Original-mode data URL handoff). Mirrored as a test helper.
-function arrayBufferToBase64(arrayBuffer) {
-  const bytes = new Uint8Array(arrayBuffer);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i += 8192) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  }
-  return btoa(bin);
-}
 
 // ============ TESTS ============
 
@@ -163,6 +154,8 @@ assert(sanitizeFilename('a'.repeat(300) + '.ogg').endsWith('.ogg'), 'extension p
 // 100 chars of '水' = 300 bytes UTF-8 -> must truncate by byte count, not char count
 const longCJK = '水'.repeat(100);
 assert(utf8ByteLength(sanitizeFilename(longCJK)) <= 255, 'CJK truncated by UTF-8 bytes');
+assert(!/[. ]$/.test(sanitizeFilename('a'.repeat(254) + '   ' + 'b'.repeat(20))), 'truncated no-ext strips exposed trailing spaces');
+assert(!/[. ]$/.test(sanitizeFilename('a'.repeat(254) + '...' + 'b'.repeat(20))), 'truncated no-ext strips exposed trailing dots');
 
 section('Wiktionary audio filename parser');
 const p1 = parseAudioFilename('En-au-Georgian.ogg');
@@ -429,8 +422,15 @@ section('Base64 encoding');
 const small = new Uint8Array([72, 101, 108, 108, 111]).buffer;
 assert(arrayBufferToBase64(small) === btoa('Hello'), 'small');
 assert(arrayBufferToBase64(new Uint8Array([]).buffer) === '', 'empty');
-const large = new Uint8Array(100000).fill(66).buffer;
-assert(atob(arrayBufferToBase64(large)).length === 100000, 'large roundtrip');
+for (const len of [1, 2, 3, 4, 5, 6, 17, 1023, 1024, 1025]) {
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = (i * 73 + 19) & 255;
+  const expected = Buffer.from(bytes).toString('base64');
+  assert(arrayBufferToBase64(bytes.buffer) === expected, `exact match for length ${len}`);
+}
+const large = new Uint8Array(100000);
+for (let i = 0; i < large.length; i++) large[i] = (i * 37) & 255;
+assert(arrayBufferToBase64(large.buffer) === Buffer.from(large).toString('base64'), 'large exact roundtrip');
 
 section('i18n locale key parity');
 // Previously read content-script.js text to find drift across mirrored
@@ -1021,14 +1021,14 @@ section('sanitizeFilename fuzz invariants');
   let allOk = true;
   let firstFailure = null;
   for (let i = 0; i < 500; i++) {
-    const len = Math.floor(rand() * 80);
+    const len = Math.floor(rand() * 350);
     let s = '';
     for (let j = 0; j < len; j++) {
       // Bias toward forbidden chars to hit the cleaning paths often.
       const r = rand();
       if (r < 0.20) s += '/';
       else if (r < 0.35) s += '\\';
-      else if (r < 0.45) s += ' ';
+      else if (r < 0.45) s += '\x00';
       else if (r < 0.55) s += '.';
       else if (r < 0.65) s += ' ';
       else s += String.fromCharCode(0x20 + Math.floor(rand() * 0x60));
@@ -1153,6 +1153,124 @@ section('Timeout budget: panel waits longer than the service worker can take');
   ]) {
     assert(Number.isFinite(ms) && ms > 0, `${name} is a finite positive duration`);
   }
+}
+
+section('Mobile Wiktionary subdomains (pickLocale + batchFolderName)');
+assert(pickLocale('fr.m.wiktionary.org') === 'fr', 'pickLocale: fr.m.wiktionary.org');
+assert(pickLocale('de.m.wiktionary.org') === 'de', 'pickLocale: de.m.wiktionary.org');
+assert(pickLocale('en.m.wiktionary.org') === 'en', 'pickLocale: en.m.wiktionary.org');
+assert(batchFolderName('en.m.wiktionary.org', 'water') === 'Wiktionary-en-water', 'batchFolderName: en.m.wiktionary.org');
+assert(batchFolderName('zh-yue.m.wiktionary.org', '水') === 'Wiktionary-zh-yue-水', 'batchFolderName: zh-yue.m.wiktionary.org');
+
+section('fetchValidatedAudio: trust boundary and abort handling');
+{
+  const OK_URL = 'https://upload.wikimedia.org/wikipedia/commons/4/4c/En-us-water.ogg';
+  const makeResp = (overrides = {}) => {
+    const body = overrides.body ?? new Uint8Array([1, 2, 3, 4]).buffer;
+    const headers = new Map(Object.entries({
+      'content-type': 'audio/ogg',
+      ...(overrides.headers || {}),
+    }));
+    return {
+      ok: overrides.ok ?? true,
+      status: overrides.status ?? 200,
+      url: overrides.url ?? OK_URL,
+      headers: { get: (k) => headers.get(k.toLowerCase()) ?? null },
+      arrayBuffer: async () => body,
+    };
+  };
+
+  async function expectReject(label, fn, pattern) {
+    let err = null;
+    try { await fn(); } catch (e) { err = e; }
+    assert(err !== null && pattern.test(err.message), label + (err ? ` (got: ${err.message})` : ' (did not throw)'));
+  }
+
+  // Happy path
+  const okBytes = await fetchValidatedAudio(OK_URL, {
+    fetchImpl: async () => makeResp({ headers: { 'content-type': 'application/ogg', 'content-length': '4' } }),
+  });
+  assert(okBytes.byteLength === 4, 'valid audio returns bytes');
+
+  // HTTP error
+  await expectReject(
+    'non-2xx rejected',
+    () => fetchValidatedAudio(OK_URL, { fetchImpl: async () => makeResp({ ok: false, status: 404 }) }),
+    /404/,
+  );
+
+  // Redirect outside allowlist
+  await expectReject(
+    'redirect outside allowlist rejected',
+    () => fetchValidatedAudio(OK_URL, { fetchImpl: async () => makeResp({ url: 'https://evil.example/a.ogg' }) }),
+    /allowlist/,
+  );
+
+  // Non-audio Content-Type
+  await expectReject(
+    'non-audio Content-Type rejected',
+    () => fetchValidatedAudio(OK_URL, { fetchImpl: async () => makeResp({ headers: { 'content-type': 'text/html' } }) }),
+    /Content-Type/,
+  );
+
+  // Oversized declared Content-Length aborts underlying fetch signal
+  let abortedOnDeclared = false;
+  await expectReject(
+    'oversized Content-Length rejected and aborted',
+    () => fetchValidatedAudio(OK_URL, {
+      maxBytes: 10,
+      fetchImpl: async (_u, opts) => {
+        opts.signal.addEventListener('abort', () => { abortedOnDeclared = true; });
+        return makeResp({ headers: { 'content-type': 'audio/ogg', 'content-length': '999' } });
+      },
+    }),
+    /declared size/,
+  );
+  assert(abortedOnDeclared, 'signal aborted when declared Content-Length exceeds maxBytes');
+
+  // Empty body
+  await expectReject(
+    'empty body rejected',
+    () => fetchValidatedAudio(OK_URL, { fetchImpl: async () => makeResp({ body: new ArrayBuffer(0) }) }),
+    /Empty/,
+  );
+
+  // Body over limit (undeclared Content-Length)
+  await expectReject(
+    'body over maxBytes rejected',
+    () => fetchValidatedAudio(OK_URL, {
+      maxBytes: 4,
+      fetchImpl: async () => makeResp({ body: new Uint8Array(8).buffer }),
+    }),
+    /input over limit/,
+  );
+
+  // Timeout aborts hanging fetch
+  await expectReject(
+    'timeout aborts hanging fetch',
+    () => fetchValidatedAudio(OK_URL, {
+      timeoutMs: 25,
+      fetchImpl: async (_u, opts) => new Promise((_res, rej) => {
+        opts.signal.addEventListener('abort', () => rej(new Error('aborted')));
+      }),
+    }),
+    /timeout/,
+  );
+
+  // External AbortSignal propagates
+  const ext = new AbortController();
+  ext.abort();
+  await expectReject(
+    'pre-aborted external signal rejects immediately',
+    () => fetchValidatedAudio(OK_URL, {
+      signal: ext.signal,
+      fetchImpl: async (_u, opts) => {
+        if (opts.signal.aborted) throw new Error('external-abort');
+        return makeResp();
+      },
+    }),
+    /external-abort/,
+  );
 }
 
 // ============ SUMMARY ============

@@ -90,7 +90,7 @@ export const i18n = {
  */
 export function pickLocale(hostname) {
   if (typeof hostname !== 'string') return 'en';
-  const match = hostname.match(/^([a-z]{2,3})\.wiktionary\.org$/);
+  const match = hostname.match(/^([a-z]{2,3})(?:\.m)?\.wiktionary\.org$/);
   const lang = match?.[1] || 'en';
   return i18n[lang] ? lang : 'en';
 }

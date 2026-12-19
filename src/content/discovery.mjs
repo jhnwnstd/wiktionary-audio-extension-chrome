@@ -59,16 +59,22 @@ export function audioItemsFromPages(pages) {
   return results;
 }
 
+const DISCOVERY_TIMEOUT_MS = 15_000;
+
 /** @param {string} url */
 async function fetchJson(url) {
-  const response = await fetch(url, { credentials: 'omit' });
-  if (!response.ok) return null;
-  // Treat a JSON parse failure as a transport failure so one bad
-  // continuation pass doesn't abort the whole panel.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DISCOVERY_TIMEOUT_MS);
   try {
+    const response = await fetch(url, { credentials: 'omit', signal: controller.signal });
+    if (!response.ok) return null;
+    // Treat a JSON parse failure as a transport failure so one bad
+    // continuation pass doesn't abort the whole panel.
     return await response.json();
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

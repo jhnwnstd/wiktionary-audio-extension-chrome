@@ -57,7 +57,8 @@ export function sanitizeFilename(filename) {
       const ext = s.slice(extIdx);
       s = truncateToBytes(s.slice(0, extIdx), 255 - utf8ByteLength(ext)) + ext;
     } else {
-      s = truncateToBytes(s, 255);
+      // Truncating mid-string can expose a trailing dot or space (invalid on Windows).
+      s = truncateToBytes(s, 255).replace(/[. ]+$/, '');
     }
   }
 

@@ -144,7 +144,7 @@ test.describe('download paths', { tag: '@live' }, () => {
   });
 
   test.afterEach(async () => {
-    await context.close();
+    if (context) await context.close();
     if (downloadMetrics.length) {
       console.log('\n========= Download timing =========');
       for (const m of downloadMetrics) {

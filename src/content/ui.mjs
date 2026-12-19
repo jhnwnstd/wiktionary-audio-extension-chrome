@@ -247,8 +247,13 @@ function previewAudio(item, button) {
     return;
   }
 
-  // Different button: tear down previous src so the browser stops decoding.
-  if (previewState.button) previewState.button.innerHTML = PLAY_SVG;
+  // Different button: reset old button and detach previewState.button before
+  // pause() so an async 'pause' event cannot clobber the newly selected button.
+  if (previewState.button) {
+    previewState.button.innerHTML = PLAY_SVG;
+    previewState.button.setAttribute('aria-pressed', 'false');
+    previewState.button = null;
+  }
   audio.pause();
   audio.removeAttribute('src');
   audio.load();
@@ -258,6 +263,7 @@ function previewAudio(item, button) {
   audio.play().catch(() => {
     if (previewState.button === button) {
       button.innerHTML = PLAY_SVG;
+      button.setAttribute('aria-pressed', 'false');
       showPreviewError(button);
       previewState.button = null;
     }
@@ -329,7 +335,7 @@ export function createUI(items, pageTitle) {
   header.style.cssText = HEADER_STYLE;
   const headerText = document.createElement('span');
   headerText.textContent = t.audioFiles;
-  const bodyId = 'wad-body-' + Math.random().toString(36).slice(2, 8);
+  const bodyId = 'wad-body';
   const minimizeBtn = document.createElement('button');
   minimizeBtn.setAttribute('data-testid', 'wad-minimize');
   minimizeBtn.setAttribute('aria-expanded', 'true');
