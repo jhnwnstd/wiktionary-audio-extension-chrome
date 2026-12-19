@@ -15,7 +15,7 @@ The extension stores your selected download mode (Original, Convert, or Both) us
 The extension makes HTTPS requests only to:
 
 - `*.wiktionary.org`, to query the MediaWiki API and find audio on the entry you are viewing
-- `upload.wikimedia.org`, to fetch audio files when you click Preview or Download
+- `upload.wikimedia.org`, to fetch the audio files on the entry you are viewing, so Preview and Download respond at once
 
 Requests are sent without cookies or credentials. After any redirect, the response URL is rechecked against this allowlist; a redirect to anywhere else is rejected and the bytes discarded. The extension contacts no analytics, advertising, or third-party server.
 

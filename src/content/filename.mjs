@@ -189,18 +189,18 @@ function escapeRegex(s) {
 // `knownWord` (the page title) anchors the trailing word segment when set,
 // which disambiguates hyphenated speakers (LL-Q1860-Speaker-Name-water)
 // from hyphenated words (well-known) that look the same structurally.
+// `filename` is already decoded (discovery takes it from the URL path), so
+// it is used as is: `?` is legal in Commons titles, and decoding a second
+// time would mangle a literal `%`.
 /**
- * @param {string} raw  filename or URL; query/fragment stripped
+ * @param {string} filename  decoded filename, e.g. `En-us-water.ogg`
  * @param {string|null} [knownWord]
  * @returns {ParsedFilename}
  */
-export function parseAudioFilename(raw, knownWord = null) {
-  if (!raw) return { lang: null, dialect: null, speaker: null, word: 'audio', extra: null, ext: '' };
+export function parseAudioFilename(filename, knownWord = null) {
+  if (!filename) return { lang: null, dialect: null, speaker: null, word: 'audio', extra: null, ext: '' };
 
-  let decoded = String(raw).split('?')[0].split('#')[0];
-  try { decoded = decodeURIComponent(decoded); } catch { /* malformed %XX */ }
-  const base = decoded.split('/').pop() || decoded;
-
+  const base = String(filename);
   const extMatch = base.match(/\.([a-z0-9]+)$/i);
   const ext = extMatch ? extMatch[1].toLowerCase() : '';
   const stem = ext ? base.slice(0, base.length - ext.length - 1) : base;

@@ -1,5 +1,6 @@
 {
-  "comment": "SHA-256 hashes of the vendored FFmpeg core. Verified by tests/unit/test.mjs and .github/workflows/ci.yml. Update via scripts/regen-ffmpeg-integrity.sh after vendoring a new core.",
+  "comment": "SHA-256 hashes of the vendored FFmpeg core. Verified by tests/unit/test.mjs and .github/workflows/ci.yml. Update via scripts/regen-ffmpeg-integrity.sh [core-version] after vendoring a new core.",
+  "coreVersion": "0.12.10",
   "algorithm": "sha256",
   "files": {
     "src/vendor/ffmpeg/core/ffmpeg-core.js": "67a48f11645f85439f3fde4f2119042c16b374b910206b7a7a24f342e28dcae3",

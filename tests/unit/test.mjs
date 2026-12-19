@@ -13,7 +13,7 @@ import {
   AUDIO_MIMES, AUDIO_EXT_RE, isAudioInfo, validImageInfo, urlTail,
 } from '../../src/shared/audio-info.mjs';
 import {
-  ensureAudioExtension, originalDownloadName, convertedBaseName,
+  ensureAudioExtension, originalDownloadName, convertedDownloadName,
 } from '../../src/shared/download-names.mjs';
 import {
   PER_FILE_MAX_BYTES, OUTPUT_MAX_BYTES,
@@ -25,8 +25,17 @@ import {
 } from '../../src/shared/sanitize-filename.mjs';
 import { pathWithFolder, batchFolderName } from '../../src/shared/paths.mjs';
 import { ByteBoundedCache } from '../../src/shared/byte-bounded-cache.mjs';
-import { arrayBufferToBase64 } from '../../src/shared/base64.mjs';
+import { arrayBufferToBase64, base64ToBytes } from '../../src/shared/base64.mjs';
 import { fetchValidatedAudio } from '../../src/shared/fetch-audio.mjs';
+import {
+  DEFAULT_OUTPUT_SETTINGS,
+  normalizeOutputSettings,
+  outputExtension,
+  outputMimeType,
+  outputTag,
+  formatOutputSummary,
+  buildTranscodeArgs,
+} from '../../src/shared/output-settings.mjs';
 import { i18n, pickLocale, translations } from '../../src/shared/i18n.mjs';
 import {
   parseAudioFilename, friendlyAudioFilename, humanReadableName,
@@ -143,8 +152,10 @@ assert(sanitizeFilename('CON') === '_CON', 'Windows reserved CON');
 assert(sanitizeFilename('com1.txt') === '_com1.txt', 'Windows reserved COM1 case-insensitive');
 assert(sanitizeFilename('PRN.ogg') === '_PRN.ogg', 'Windows reserved PRN with extension');
 assert(sanitizeFilename('normal.txt') === 'normal.txt', 'non-reserved unchanged');
-assert(sanitizeFilename('foo.ogg?utm_source=bar') === 'foo.ogg', 'query string stripped');
-assert(sanitizeFilename('foo.ogg#frag') === 'foo.ogg', 'fragment stripped');
+// Inputs are filenames, never URLs: `?` is legal in Commons titles and must
+// not cut the name short (it used to be treated as a query string).
+assert(sanitizeFilename('english_what?.wav') === 'english_what_.wav', '? replaced, extension kept');
+assert(sanitizeFilename('Do#1.ogg') === 'Do#1.ogg', '# is a legal filename character');
 assert(sanitizeFilename('水.ogg') === '水.ogg', 'CJK preserved');
 assert(sanitizeFilename('café.mp3') === 'café.mp3', 'accented preserved');
 
@@ -164,10 +175,12 @@ const p2 = parseAudioFilename('De-Wasser.ogg');
 assert(p2.lang === 'de' && p2.dialect === null && p2.word === 'Wasser' && p2.ext === 'ogg', 'De-Wasser.ogg');
 const p3 = parseAudioFilename('LL-Q1860_(eng)-Speaker-water.wav');
 assert(p3.lang === 'eng' && p3.speaker === 'Speaker' && p3.word === 'water' && p3.ext === 'wav', 'LinguaLibre format');
-const p4 = parseAudioFilename('En-au-Georgian.ogg?utm_source=en.wiktionary.org&utm_campaign=imageinfo');
-assert(p4.lang === 'en' && p4.dialect === 'au' && p4.word === 'Georgian' && p4.ext === 'ogg', 'strips query string');
-const p5 = parseAudioFilename('https://upload.wikimedia.org/wikipedia/commons/4/4c/En-us-water.ogg');
-assert(p5.lang === 'en' && p5.dialect === 'us' && p5.word === 'water', 'full URL -> last path segment');
+// Discovery hands the parser an already-decoded filename. A `?` in it is
+// part of the title, so the extension after it must survive.
+const p4 = parseAudioFilename('En-us-what?.wav');
+assert(p4.lang === 'en' && p4.dialect === 'us' && p4.word === 'what?' && p4.ext === 'wav', '? in title keeps extension');
+const p5 = parseAudioFilename('En-us-100%41.ogg');
+assert(p5.word === '100%41', 'no second percent-decoding of a decoded name');
 const p6 = parseAudioFilename('weird_name.mp3');
 assert(p6.lang === null && p6.word === 'weird_name' && p6.ext === 'mp3', 'unparseable falls back to stem');
 const p7 = parseAudioFilename('');
@@ -179,7 +192,7 @@ assert(formatAudio('De-Wasser.ogg') === 'german_Wasser.ogg', 'De-Wasser -> germa
 assert(formatAudio('En-us-water.ogg') === 'english_american_water.ogg', 'En-us-water -> english_american_water');
 assert(formatAudio('Fr-eau.ogg') === 'french_eau.ogg', 'Fr-eau -> french_eau');
 assert(formatAudio('LL-Q1860_(eng)-Stebbington-water.wav') === 'english_water_Stebbington.wav', 'LL -> english_word_speaker');
-assert(formatAudio('En-au-Georgian.ogg?utm_source=foo') === 'english_australian_Georgian.ogg', 'friendly strips utm');
+assert(formatAudio('En-us-what?.wav') === 'english_american_what?.wav', '? in title: extension kept (sanitized later)');
 assert(formatAudio('weird_name.mp3') === 'weird-name.mp3', 'unparseable: underscore in word -> hyphen (within-field)');
 assert(formatAudio('En-xx-thing.ogg') === 'english_xx_thing.ogg', 'unknown dialect -> code');
 
@@ -431,6 +444,19 @@ for (const len of [1, 2, 3, 4, 5, 6, 17, 1023, 1024, 1025]) {
 const large = new Uint8Array(100000);
 for (let i = 0; i < large.length; i++) large[i] = (i * 37) & 255;
 assert(arrayBufferToBase64(large.buffer) === Buffer.from(large).toString('base64'), 'large exact roundtrip');
+// Decoder: what the offscreen document applies to audio sent over the port.
+for (const len of [0, 1, 2, 3, 4, 5, 1025]) {
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = (i * 73 + 19) & 255;
+  const back = base64ToBytes(arrayBufferToBase64(bytes.buffer));
+  assert(back.length === len && back.every((b, i) => b === bytes[i]), `decode roundtrip for length ${len}`);
+}
+assert(base64ToBytes(arrayBufferToBase64(large.buffer)).every((b, i) => b === large[i]), 'decode large roundtrip');
+{
+  let threw = false;
+  try { base64ToBytes('not base64!'); } catch { threw = true; }
+  assert(threw, 'malformed base64 throws');
+}
 
 section('i18n locale key parity');
 // Previously read content-script.js text to find drift across mirrored
@@ -587,43 +613,53 @@ assert(c1.delete('a') === true, 'delete: returns true on hit');
 assert(c1.size() === 0, 'delete: size=0 after');
 assert(c1.bytes() === 0, 'delete: bytes=0 after');
 
-// set refuses duplicates and oversize entries; caller keeps ownership.
-const evictions = [];
-const c2 = new ByteBoundedCache(50, v => evictions.push(v));
+// set refuses duplicates and oversize entries.
+const c2 = new ByteBoundedCache(50);
 assert(c2.set('a', 'A', 10) === true, 'set: first store');
 assert(c2.set('a', 'A2', 10) === false, 'set: duplicate refused');
 assert(c2.peek('a') === 'A', 'duplicate refused: original kept');
 assert(c2.set('big', 'BIG', 51) === false, 'set: oversize refused');
-assert(evictions.length === 0, 'oversize refused: onEvict NOT called for refused value');
+assert(c2.has('a') && c2.bytes() === 10, 'oversize refused: nothing evicted for it');
 
 // Eviction order is insertion order (LRU = oldest at head).
-const c3 = new ByteBoundedCache(30, v => evictions.push(v));
-evictions.length = 0;
+const c3 = new ByteBoundedCache(30);
 c3.set('a', 'A', 10);
 c3.set('b', 'B', 10);
 c3.set('c', 'C', 10);
 assert(c3.bytes() === 30, 'three at cap: bytes=30');
 c3.set('d', 'D', 10);
-assert(evictions.join(',') === 'A', 'oldest evicted first');
-assert(c3.has('a') === false, 'oldest gone after eviction');
-assert(c3.has('d'), 'newest present after eviction');
+assert(c3.has('a') === false, 'oldest evicted first');
+assert(c3.has('b') && c3.has('c') && c3.has('d'), 'only the oldest was evicted');
 assert(c3.bytes() === 30, 'bytes still at cap after eviction');
 
+// Evicts as many as it takes, oldest first, and no more.
+const c3b = new ByteBoundedCache(30);
+c3b.set('a', 'A', 10);
+c3b.set('b', 'B', 10);
+c3b.set('c', 'C', 10);
+c3b.set('big', 'BIG', 25);
+assert([...c3b.keys()].join(',') === 'big', 'large insert evicts the three it must');
+assert(c3b.bytes() === 25, 'bytes after multi-eviction');
+const c3c = new ByteBoundedCache(30);
+c3c.set('a', 'A', 10);
+c3c.set('b', 'B', 10);
+c3c.set('c', 'C', 10);
+c3c.set('mid', 'MID', 15);
+assert([...c3c.keys()].join(',') === 'c,mid', 'evicts only until the new entry fits');
+
 // peek refreshes recency: a touched entry survives the next eviction.
-evictions.length = 0;
-const c4 = new ByteBoundedCache(30, v => evictions.push(v));
+const c4 = new ByteBoundedCache(30);
 c4.set('a', 'A', 10);
 c4.set('b', 'B', 10);
 c4.set('c', 'C', 10);
 c4.peek('a');
 c4.set('d', 'D', 10);
-assert(evictions.join(',') === 'B', 'peek refreshed recency: b evicted instead of a');
+assert(c4.has('b') === false, 'peek refreshed recency: b evicted instead of a');
 assert(c4.has('a'), 'a survived after peek-refresh');
 assert(c4.has('d'), 'd inserted');
 
 // Bytes invariant holds through mixed sequences.
-evictions.length = 0;
-const c5 = new ByteBoundedCache(100, v => evictions.push(v));
+const c5 = new ByteBoundedCache(100);
 const ops = [
   () => c5.set('x', 'X', 30),
   () => c5.set('y', 'Y', 25),
@@ -642,13 +678,6 @@ for (const k of c5.keys()) {
 assert(c5.bytes() === expectedBytes,
   `bytes invariant: cache reports ${c5.bytes()}, sum of live entries is ${expectedBytes}`);
 
-// onEvict on explicit delete (transcoded cache's blob-revoke contract).
-evictions.length = 0;
-const c6 = new ByteBoundedCache(100, v => evictions.push(v));
-c6.set('a', 'A', 10);
-c6.delete('a');
-assert(evictions.join(',') === 'A', 'delete calls onEvict');
-
 // Reject inputs that would corrupt the bytes counter. NaN slips past a
 // bare `> maxBytes` because NaN comparisons are always false; without the
 // Number.isFinite gate the NaN would land in #bytes and never recover.
@@ -659,29 +688,6 @@ assert(c7.set('inf', 'X', Infinity) === false, 'Infinity byteCost refused');
 assert(c7.size() === 0 && c7.bytes() === 0, 'refused inserts left cache empty');
 assert(c7.set('ok', 'X', 0) === true, 'zero byteCost accepted (some payloads legitimately have no cost)');
 assert(c7.bytes() === 0, 'zero-byteCost entry contributes 0 to bytes()');
-
-// onEvict-throws keeps cache invariants intact. The contract: a throwing
-// callback propagates the error to set/delete, but #bytes stays in sync
-// with #map and the entry is consistently removed.
-const c8 = new ByteBoundedCache(30, () => { throw new Error('boom'); });
-c8.set('a', 'A', 10);
-c8.set('b', 'B', 10);
-c8.set('c', 'C', 10);
-let threwOnEviction = false;
-try { c8.set('d', 'D', 10); } catch { threwOnEviction = true; }
-assert(threwOnEviction, 'throwing onEvict propagates to set caller');
-// After the throw: the cache state must still be coherent. 'a' was the
-// eviction target (it should be gone), and the failed onEvict shouldn't
-// leave its bytes in the counter.
-assert(c8.has('a') === false, 'invariant: evicted entry is gone even though onEvict threw');
-assert(c8.bytes() === c8.size() * 10, 'invariant: #bytes still equals sum of live entries after throw');
-let deleteThrew = false;
-const c9 = new ByteBoundedCache(100, () => { throw new Error('boom'); });
-c9.set('a', 'A', 10);
-try { c9.delete('a'); } catch { deleteThrew = true; }
-assert(deleteThrew, 'throwing onEvict propagates from delete too');
-assert(c9.has('a') === false, 'delete: entry gone even though onEvict threw');
-assert(c9.bytes() === 0, 'delete: #bytes correct even though onEvict threw');
 
 section('createModeCache: transient failure does not poison the cache');
 const { createModeCache } = await import('../../src/shared/mode-cache.mjs');
@@ -797,93 +803,6 @@ assert(!isAudioContentType(''), 'empty string rejected');
 assert(!isAudioContentType(null), 'null rejected');
 assert(!isAudioContentType(undefined), 'undefined rejected');
 
-section('createBlobRegistry: orphan-blob backstop');
-const { createBlobRegistry } = await import('../../src/shared/blob-registry.mjs');
-
-// Helper: build a registry with a fake revoke + a controllable clock.
-function buildRegistry({ ttlMs = 1000, maxEntries = 4 } = {}) {
-  const revoked = [];
-  let now = 1_000_000;
-  const reg = createBlobRegistry({
-    revoke: (u) => { revoked.push(u); },
-    now: () => now,
-    ttlMs,
-    maxEntries,
-  });
-  return { reg, revoked, advance(ms) { now += ms; } };
-}
-
-// Basic register + unregister.
-{
-  const { reg, revoked } = buildRegistry();
-  reg.register('blob:a');
-  assert(reg.size() === 1, 'register: size=1');
-  assert(reg.has('blob:a'), 'register: has');
-  reg.unregister('blob:a');
-  assert(reg.size() === 0, 'unregister: size=0');
-  assert(!reg.has('blob:a'), 'unregister: !has');
-  assert(revoked.length === 0, 'unregister does NOT call revoke (caller did it)');
-}
-
-// Reregister moves URL to the tail (refreshes LRU).
-{
-  const { reg } = buildRegistry({ maxEntries: 3 });
-  reg.register('a'); reg.register('b'); reg.register('c');
-  reg.register('a');  // re-register moves a to tail
-  reg.register('d');  // forces eviction; b should go, not a
-  assert(reg.has('a'), 'reregistered a survives');
-  assert(!reg.has('b'), 'b evicted');
-  assert(reg.has('c') && reg.has('d'), 'c and d present');
-}
-
-// Count cap: oldest evicted (and revoked) when over.
-{
-  const { reg, revoked } = buildRegistry({ maxEntries: 3 });
-  reg.register('a'); reg.register('b'); reg.register('c'); reg.register('d');
-  assert(reg.size() === 3, 'count cap holds at 3');
-  assert(revoked.join(',') === 'a', 'oldest revoked first');
-  assert(!reg.has('a') && reg.has('b') && reg.has('c') && reg.has('d'));
-}
-
-// TTL sweep on register.
-{
-  const { reg, revoked, advance } = buildRegistry({ ttlMs: 500 });
-  reg.register('old');
-  advance(600);
-  reg.register('new');  // sweep triggers; 'old' is past TTL
-  assert(!reg.has('old'), 'TTL: old gone');
-  assert(reg.has('new'), 'TTL: new present');
-  assert(revoked.join(',') === 'old', 'TTL: old revoked');
-}
-
-// TTL sweep is insertion-order-aware (breaks early once it sees a fresh).
-{
-  const { reg, revoked, advance } = buildRegistry({ ttlMs: 500 });
-  reg.register('old1');
-  advance(100);
-  reg.register('old2');
-  advance(500);  // old1 now 600ms old, old2 500ms old; only old1 past TTL
-  reg.register('new');
-  assert(!reg.has('old1'), 'TTL: old1 gone (>500ms)');
-  // old2 is exactly at TTL boundary; allow either kept or gone.
-  assert(reg.has('new'), 'TTL: new present');
-  assert(revoked.includes('old1'), 'TTL: old1 revoked');
-}
-
-// Throwing revoke doesn't break the registry; entry is still removed.
-{
-  const reg = createBlobRegistry({
-    revoke: () => { throw new Error('boom'); },
-    now: () => 0,
-    maxEntries: 1,
-  });
-  reg.register('a');
-  reg.register('b');  // forces eviction of a; revoke throws
-  assert(!reg.has('a'), 'throwing revoke: entry still removed');
-  assert(reg.has('b'), 'throwing revoke: new entry inserted');
-  assert(reg.size() === 1, 'registry size correct after throw');
-}
-
 // Vendored FFmpeg core supply-chain integrity. Catches a malicious or
 // accidental swap of the wasm core during a vendor update. Hashes are
 // regenerated via scripts/regen-ffmpeg-integrity.sh.
@@ -931,15 +850,15 @@ section('Download naming: WAV sources disambiguate, everything else is left alon
   // the two sides can never disagree about whether there is a collision.
   assert(originalDownloadName('english_water_Speaker.wav') === 'english_water_Speaker_raw.wav',
     'wav source: original tagged _raw');
-  assert(convertedBaseName('english_water_Speaker.wav') === 'english_water_Speaker_48k-mono',
+  assert(convertedDownloadName('english_water_Speaker.wav') === 'english_water_Speaker_48k-mono.wav',
     'wav source: conversion tagged _48k-mono');
-  assert(originalDownloadName('a.wav') !== `${convertedBaseName('a.wav')}.wav`,
+  assert(originalDownloadName('a.wav') !== convertedDownloadName('a.wav'),
     'wav source: the two downloads no longer collide');
 
   // Case-insensitive on the way in, normalized to lowercase .wav on the way
   // out so the pair reads consistently on disk.
   assert(originalDownloadName('Sample.WAV') === 'Sample_raw.wav', 'WAV uppercase: original tagged');
-  assert(convertedBaseName('Sample.WAV') === 'Sample_48k-mono', 'WAV uppercase: conversion tagged');
+  assert(convertedDownloadName('Sample.WAV') === 'Sample_48k-mono.wav', 'WAV uppercase: conversion tagged');
 
   // Every non-WAV source keeps the name it already had: the extensions
   // differ, so there is nothing to disambiguate and no reason to churn.
@@ -953,20 +872,22 @@ section('Download naming: WAV sources disambiguate, everything else is left alon
   ]) {
     const stem = src.slice(0, src.length - ext.length - 1);
     assert(originalDownloadName(src) === src, `${ext} source: original name unchanged`);
-    assert(convertedBaseName(src) === stem, `${ext} source: conversion base is the plain stem`);
-    assert(originalDownloadName(src) !== `${convertedBaseName(src)}.wav`,
+    assert(convertedDownloadName(src) === `${stem}.wav`, `${ext} source: conversion is the plain stem + .wav`);
+    assert(originalDownloadName(src) !== convertedDownloadName(src),
       `${ext} source: no collision to begin with`);
   }
 
   // Naming runs after the audio-extension clamp, so a non-audio extension is
   // rewritten to .ogg first and is therefore never treated as a collision.
   assert(originalDownloadName('payload.exe') === 'payload.ogg', 'clamped first: .exe -> .ogg, untagged');
-  assert(convertedBaseName('payload.exe') === 'payload', 'clamped first: conversion base is the stem');
+  assert(convertedDownloadName('payload.exe') === 'payload.wav', 'clamped first: conversion is the stem + .wav');
+  // A name that is all extension still yields a real stem, not a bare ".wav".
+  assert(convertedDownloadName('.ogg') === 'audio.wav', 'extension-only name: conversion falls back to audio.wav');
 
   // Degenerate inputs still produce a usable, non-colliding pair.
   for (const bad of [null, undefined, '', 42, 'noext']) {
     const orig = originalDownloadName(/** @type {any} */ (bad));
-    const conv = `${convertedBaseName(/** @type {any} */ (bad))}.wav`;
+    const conv = convertedDownloadName(/** @type {any} */ (bad));
     assert(typeof orig === 'string' && orig.length > 0, `degenerate ${JSON.stringify(bad)}: original is a usable name`);
     assert(orig !== conv, `degenerate ${JSON.stringify(bad)}: pair does not collide`);
   }
@@ -1131,10 +1052,12 @@ section('Timeout budget: panel waits longer than the service worker can take');
   // The bug this pins: the panel gave up at 120 s while the SW's worst case
   // (90 s transcode + 60 s download wait) was 150 s, so a slow conversion
   // showed "Failed" for a file that still landed on disk.
+  // Convert fetches the audio in the SW before handing it to offscreen, so
+  // its worst case is all three waits in sequence.
+  const convertWorst = AUDIO_FETCH_TIMEOUT_MS + TRANSCODE_TIMEOUT_MS + DOWNLOAD_WAIT_TIMEOUT_MS;
   assert(
-    CONVERT_MESSAGE_TIMEOUT_MS > TRANSCODE_TIMEOUT_MS + DOWNLOAD_WAIT_TIMEOUT_MS,
-    `convert budget (${CONVERT_MESSAGE_TIMEOUT_MS}ms) exceeds SW worst case ` +
-    `(${TRANSCODE_TIMEOUT_MS} + ${DOWNLOAD_WAIT_TIMEOUT_MS} = ${TRANSCODE_TIMEOUT_MS + DOWNLOAD_WAIT_TIMEOUT_MS}ms)`
+    CONVERT_MESSAGE_TIMEOUT_MS > convertWorst,
+    `convert budget (${CONVERT_MESSAGE_TIMEOUT_MS}ms) exceeds SW worst case (${convertWorst}ms)`
   );
   assert(
     ORIGINAL_MESSAGE_TIMEOUT_MS > AUDIO_FETCH_TIMEOUT_MS + DOWNLOAD_WAIT_TIMEOUT_MS,
@@ -1271,6 +1194,68 @@ section('fetchValidatedAudio: trust boundary and abort handling');
     }),
     /external-abort/,
   );
+}
+
+section('output-settings: allowlist, ffmpeg args, summary, and naming');
+{
+  // Defaults match the legacy fixed Praat-ready recipe byte-for-byte.
+  const def = normalizeOutputSettings(null);
+  assert(def.outputFormat === 'wav16' && def.sampleRate === '48000' && def.channels === '1',
+    'default output settings match legacy Praat preset');
+  assert(outputExtension(def) === 'wav', 'default extension is wav');
+  assert(outputMimeType(def) === 'audio/wav', 'default mime is audio/wav');
+  assert(outputTag(def) === '48k-mono', 'default tag is 48k-mono');
+  assert(formatOutputSummary(def) === '16-bit Linear PCM, 48 kHz, mono, TPDF-dithered.',
+    'default summary unchanged');
+  const defBuild = buildTranscodeArgs(def);
+  assert(defBuild.outName === 'out.wav', 'default outName is out.wav');
+  assert(
+    defBuild.args.join(' ') === '-i in.bin -vn -t 120 -af aresample=dither_method=triangular -c:a pcm_s16le -ar 48000 -ac 1 -y out.wav',
+    'default ffmpeg args match legacy recipe exactly',
+  );
+
+  // Unknown/hostile values coerce safely back to defaults.
+  const bad = normalizeOutputSettings({
+    outputFormat: 'mp3;rm -rf /',
+    sampleRate: '999999',
+    channels: '99',
+  });
+  assert(
+    bad.outputFormat === DEFAULT_OUTPUT_SETTINGS.outputFormat &&
+    bad.sampleRate === DEFAULT_OUTPUT_SETTINGS.sampleRate &&
+    bad.channels === DEFAULT_OUTPUT_SETTINGS.channels,
+    'hostile settings coerce to defaults',
+  );
+
+  // 24-bit WAV at 44.1 kHz, preserving source channels.
+  const wav24 = normalizeOutputSettings({ outputFormat: 'wav24', sampleRate: '44100', channels: 'source' });
+  assert(outputTag(wav24) === '24bit-44.1k', 'wav24 44.1k source-channels tag');
+  assert(formatOutputSummary(wav24) === '24-bit Linear PCM, 44.1 kHz, source channels.',
+    'wav24 summary omits TPDF dither');
+  const wav24Build = buildTranscodeArgs(wav24);
+  assert(wav24Build.outName === 'out.wav', 'wav24 outName');
+  assert(
+    wav24Build.args.join(' ') === '-i in.bin -vn -t 120 -c:a pcm_s24le -ar 44100 -y out.wav',
+    'wav24 ffmpeg args omit -af and -ac when source',
+  );
+  assert(originalDownloadName('sample.wav', wav24) === 'sample_raw.wav', 'wav24 on wav source tags _raw');
+  assert(convertedDownloadName('sample.wav', wav24) === 'sample_24bit-44.1k.wav', 'wav24 on wav source tags profile');
+
+  // FLAC at source sample rate and source channels.
+  const flac = normalizeOutputSettings({ outputFormat: 'flac', sampleRate: 'source', channels: 'source' });
+  assert(outputExtension(flac) === 'flac', 'flac extension');
+  assert(outputMimeType(flac) === 'audio/flac', 'flac mime');
+  assert(outputTag(flac) === 'converted', 'flac source/source tag');
+  const flacBuild = buildTranscodeArgs(flac);
+  assert(flacBuild.outName === 'out.flac', 'flac outName');
+  assert(
+    flacBuild.args.join(' ') === '-i in.bin -vn -t 120 -c:a flac -y out.flac',
+    'flac ffmpeg args omit -af, -ar, and -ac when source',
+  );
+  assert(originalDownloadName('sample.wav', flac) === 'sample.wav', 'flac on wav source needs no _raw tag');
+  assert(convertedDownloadName('sample.wav', flac) === 'sample.flac', 'flac on wav source writes .flac');
+  assert(originalDownloadName('sample.flac', flac) === 'sample_raw.flac', 'flac on flac source tags _raw');
+  assert(convertedDownloadName('sample.flac', flac) === 'sample_converted.flac', 'flac on flac source disambiguates');
 }
 
 // ============ SUMMARY ============

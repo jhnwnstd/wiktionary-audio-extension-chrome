@@ -125,4 +125,37 @@ test.describe('popup', () => {
       return contexts.length;
     }), { timeout: 10_000 }).toBeGreaterThan(0);
   });
+
+  test('output settings stay collapsed by default and persist when changed', async () => {
+    const page = await context.newPage();
+    await page.goto(`chrome-extension://${extensionId}/popup.html`);
+
+    await page.getByTestId('wad-mode-convert').check();
+    const details = page.locator('#output-details');
+    await expect(details).toBeVisible();
+    await expect(details).not.toHaveAttribute('open');
+    await expect(page.getByTestId('wad-output-summary')).toHaveText(
+      '16-bit Linear PCM, 48 kHz, mono, TPDF-dithered.',
+    );
+
+    await details.locator('summary').click();
+    await page.getByTestId('wad-output-format').selectOption('flac');
+    await page.getByTestId('wad-sample-rate').selectOption('source');
+    await page.getByTestId('wad-channels').selectOption('source');
+    await expect(page.getByTestId('wad-output-summary')).toHaveText(
+      'FLAC (lossless), source rate, source channels.',
+    );
+
+    await expect
+      .poll(async () => page.evaluate(() => chrome.storage.sync.get(['outputFormat', 'sampleRate', 'channels'])))
+      .toEqual({ outputFormat: 'flac', sampleRate: 'source', channels: 'source' });
+
+    await page.reload();
+    await expect(page.getByTestId('wad-output-format')).toHaveValue('flac');
+    await expect(page.getByTestId('wad-sample-rate')).toHaveValue('source');
+    await expect(page.getByTestId('wad-channels')).toHaveValue('source');
+    await expect(page.getByTestId('wad-output-summary')).toHaveText(
+      'FLAC (lossless), source rate, source channels.',
+    );
+  });
 });

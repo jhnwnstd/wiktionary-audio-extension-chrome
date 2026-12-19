@@ -1,11 +1,21 @@
 // @ts-check
-// popup.js: Settings for download mode (Original / Convert / Both).
+// popup.js: Settings for download mode and optional conversion output profile.
+
+import {
+  DEFAULT_OUTPUT_SETTINGS,
+  formatOutputSummary,
+  normalizeOutputSettings,
+} from './shared/output-settings.mjs';
 
 /** @type {HTMLInputElement[]} */
 const radios = /** @type {HTMLInputElement[]} */ (
   [...document.querySelectorAll('input[name="mode"]')]
 );
 const wavWarning = /** @type {HTMLElement} */ (document.getElementById('wav-warning'));
+const outputSummary = /** @type {HTMLElement} */ (document.getElementById('output-summary'));
+const outputFormatEl = /** @type {HTMLSelectElement} */ (document.getElementById('output-format'));
+const sampleRateEl = /** @type {HTMLSelectElement} */ (document.getElementById('sample-rate'));
+const channelsEl = /** @type {HTMLSelectElement} */ (document.getElementById('channels'));
 const statusEl = /** @type {HTMLElement} */ (document.getElementById('status'));
 /** @type {number | null} */
 let statusTimer = null;
@@ -16,9 +26,18 @@ function getSelectedMode() {
   return v === 'convert' || v === 'both' ? v : 'original';
 }
 
+function getOutputSettings() {
+  return normalizeOutputSettings({
+    outputFormat: outputFormatEl.value,
+    sampleRate: sampleRateEl.value,
+    channels: channelsEl.value,
+  });
+}
+
 function updateWarningVisibility() {
   const mode = getSelectedMode();
   wavWarning.classList.toggle('show', mode === 'convert' || mode === 'both');
+  outputSummary.textContent = formatOutputSummary(getOutputSettings());
 }
 
 /**
@@ -39,22 +58,30 @@ function showStatus(message, type, duration = 1500) {
 
 async function loadSettings() {
   try {
-    const { mode = 'original' } = await chrome.storage.sync.get({ mode: 'original' });
-    const radio = radios.find(r => r.value === mode);
+    const stored = await chrome.storage.sync.get({
+      mode: 'original',
+      ...DEFAULT_OUTPUT_SETTINGS,
+    });
+    const radio = radios.find(r => r.value === stored.mode);
     if (radio) radio.checked = true;
+    const settings = normalizeOutputSettings(stored);
+    outputFormatEl.value = settings.outputFormat;
+    sampleRateEl.value = settings.sampleRate;
+    channelsEl.value = settings.channels;
     updateWarningVisibility();
   } catch {
     showStatus('Could not load settings', 'error', 3000);
   }
 }
 
-// UI changes apply synchronously (radio state + warning); storage.set is
+// UI changes apply synchronously (radio state + summary); storage.set is
 // then awaited.
 async function saveSettings() {
   const mode = getSelectedMode();
+  const outputSettings = getOutputSettings();
   updateWarningVisibility();
   try {
-    await chrome.storage.sync.set({ mode });
+    await chrome.storage.sync.set({ mode, ...outputSettings });
     // Switching INTO Convert/Both is a "download imminent" signal too.
     notifyPopupOpened();
   } catch {
@@ -70,5 +97,6 @@ function notifyPopupOpened() {
 }
 
 radios.forEach(r => r.addEventListener('change', saveSettings));
+[outputFormatEl, sampleRateEl, channelsEl].forEach(el => el.addEventListener('change', saveSettings));
 loadSettings();
 notifyPopupOpened();

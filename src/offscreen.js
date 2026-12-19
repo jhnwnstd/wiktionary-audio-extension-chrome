@@ -1,19 +1,16 @@
 // offscreen.js: FFmpeg.wasm audio conversion (MV3 module, CSP safe).
+//
+// No network access of its own: the service worker fetches and validates
+// the audio and sends the bytes. Every request arrives on its own port, and
+// the port's lifetime bounds everything done for it. The SW closes the port
+// when it is finished with the reply, when it gives up (TRANSCODE_TIMEOUT_MS),
+// or by dying; on close, this side stops a conversion still running and
+// revokes the WAV blob URL it handed out.
 
-import { OUTPUT_MAX_BYTES } from "./shared/limits.mjs";
-import { isAllowedAudioUrl } from "./shared/audio-allowlist.mjs";
-import { fetchValidatedAudio } from "./shared/fetch-audio.mjs";
-import { sanitizeFilename } from "./shared/sanitize-filename.mjs";
-import { createBlobRegistry } from "./shared/blob-registry.mjs";
+import { PER_FILE_MAX_BYTES, OUTPUT_MAX_BYTES } from "./shared/limits.mjs";
+import { base64ToBytes } from "./shared/base64.mjs";
+import { buildTranscodeArgs, normalizeOutputSettings, outputMimeType } from "./shared/output-settings.mjs";
 import { FFmpeg } from "./vendor/ffmpeg/ffmpeg.mjs";
-
-// Backstop GC: if SW restarts between speculative transcode and user
-// click, the SW's transcodedCache loses its bookkeeping but the blob is
-// still in this document's heap. TTL + count cap clean it up here so the
-// orphan can't accumulate across a session of conversions.
-const blobRegistry = createBlobRegistry({
-  revoke: (url) => { try { URL.revokeObjectURL(url); } catch { /* gone */ } },
-});
 
 const DEBUG = false;
 const log = DEBUG ? console.log.bind(console) : () => {};
@@ -24,85 +21,86 @@ const wasmURL = chrome.runtime.getURL("vendor/ffmpeg/core/ffmpeg-core.wasm");
 
 const ffmpeg = new FFmpeg();
 let loaded = false;
+/** @type {Promise<void> | null} */
 let loadPromise = null;
+
+// Kill the worker and forget it was loaded. terminate() rejects every call
+// pending on it, so whoever awaits the old worker fails fast, and the next
+// loadFFmpeg() starts a clean one.
+function resetFFmpeg() {
+  try { ffmpeg.terminate(); } catch { /* already dead */ }
+  loaded = false;
+  loadPromise = null;
+}
 
 async function loadFFmpeg() {
   if (loaded) return;
   if (loadPromise) return loadPromise;
 
   loadPromise = (async () => {
-    log('[Offscreen] Loading FFmpeg...');
     const start = Date.now();
-
-    let loadTimer;
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer;
     try {
-      const timeout = new Promise((_, reject) => {
-        loadTimer = setTimeout(() => reject(new Error('FFmpeg load timeout (60s)')), 60000);
-      });
-      await Promise.race([ffmpeg.load({ coreURL, wasmURL }), timeout]);
-
+      await Promise.race([
+        ffmpeg.load({ coreURL, wasmURL }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('FFmpeg load timeout (60s)')), 60_000);
+        }),
+      ]);
       loaded = true;
       log(`[Offscreen] FFmpeg loaded in ${Date.now() - start}ms`);
     } catch (error) {
       logError('[Offscreen] FFmpeg load failed:', error);
-      // Kill the worker before a retry. If we lose the race, ffmpeg.load()
-      // is still resolving in the background; without terminate(), a retry
-      // would spawn a second LOAD message and both eventually settle, with
-      // the late one able to replace the worker mid-transcode and trash
-      // MEMFS state. terminate() rejects the pending LOAD and forces the
-      // next loadFFmpeg() to start clean.
-      try { ffmpeg.terminate(); } catch { /* already dead */ }
-      loaded = false;
-      loadPromise = null;
+      // A load that lost the race may still settle later and swap the worker
+      // mid-transcode; resetting kills it so a retry starts clean.
+      resetFFmpeg();
       throw error;
     } finally {
-      clearTimeout(loadTimer);
+      clearTimeout(timer);
     }
   })();
 
   return loadPromise;
 }
 
-async function cleanupFiles(...names) {
-  for (const name of names) {
-    try { await ffmpeg.deleteFile(name); } catch {}
+// Default recipe: 16-bit PCM WAV, mono, 48 kHz, TPDF dither. Custom choices
+// come through normalizeOutputSettings() and buildTranscodeArgs(), strictly
+// allowlisted. No normalization or trimming (lossy source, can't restore
+// fidelity). `-t 120` caps output duration as a DoS guard. File names in
+// FFmpeg's memory FS are fixed, so nothing derived from the page or storage
+// reaches its argument list.
+/**
+ * @param {Uint8Array} input
+ * @param {import('./shared/output-settings.mjs').OutputSettings} settings
+ * @returns {Promise<Uint8Array<ArrayBuffer>>}
+ */
+async function runTranscode(input, settings) {
+  const { args, outName } = buildTranscodeArgs(settings, 'in.bin');
+  try {
+    await ffmpeg.writeFile('in.bin', input);
+    const code = await ffmpeg.exec(args);
+    // exec resolves with FFmpeg's exit code instead of rejecting, and a
+    // failed run can still leave a partial or empty output file behind.
+    if (code !== 0) throw new Error(`FFmpeg exited with code ${code}`);
+    const out = await ffmpeg.readFile(outName);
+    if (!out.byteLength) throw new Error('empty output');
+    // Final DoS guard if `-t 120` didn't bound output.
+    if (out.byteLength > OUTPUT_MAX_BYTES) throw new Error('output over limit');
+    return out;
+  } finally {
+    for (const name of ['in.bin', outName]) {
+      try { await ffmpeg.deleteFile(name); } catch { /* never written, or worker reset */ }
+    }
   }
 }
 
-// Fixed recipe: 16-bit PCM WAV, mono, 48 kHz, TPDF dither. No normalization
-// or trimming (lossy source, can't restore fidelity). `-t 120` caps output
-// at ~12 MB as a DoS guard. `aresample=dither_method=triangular` requires
-// libavfilter+aresample (default in upstream @ffmpeg/core); no runtime
-// probe or filter fallback because a failed exec can poison the worker.
-async function runTranscode(inName, outName) {
-  const args = [
-    '-i', inName, '-vn',
-    '-t', '120',
-    '-af', 'aresample=dither_method=triangular',
-    '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '1',
-    '-y', outName,
-  ];
-  log('[Offscreen] ffmpeg', args.join(' '));
-  const exitCode = await ffmpeg.exec(args);
-  // ffmpeg.exec resolves with the process exit code (0 = ok) rather than
-  // rejecting on failure; ignoring it can surface partial/empty output as ok.
-  if (exitCode !== 0) {
-    throw new Error(`FFmpeg exited with code ${exitCode}`);
-  }
-}
-
-// Serialize TRANSCODE: FFmpeg's in-memory FS is shared, so concurrent
-// exec would race on `in.bin` / `${outBase}.wav`. PING and PREWARM bypass
-// the queue (loadFFmpeg has its own loadPromise guard).
+// One conversion at a time: FFmpeg's memory FS and its single worker are
+// shared, so concurrent runs would race on in.bin / out.wav. Queued tasks
+// never reject. PING and PREWARM bypass the queue (loadFFmpeg has its own
+// loadPromise guard).
 /** @type {Promise<void>} */
 let transcodeQueue = Promise.resolve();
-
-/** @param {() => Promise<void>} task */
-function serializeTranscode(task) {
-  const next = transcodeQueue.then(task, task);
-  transcodeQueue = next.catch(() => {});
-  return next;
-}
 
 chrome.runtime.onConnect.addListener(port => {
   if (port.name !== 'ffmpeg') return;
@@ -114,21 +112,15 @@ chrome.runtime.onConnect.addListener(port => {
     try { port.disconnect(); } catch { /* already gone */ }
     return;
   }
-  log('[Offscreen] Port connected');
 
-  // Track per-port liveness. The background side calls port.disconnect()
-  // on its own timeout or on completion; once that fires, postMessage on
-  // this port throws. safePost gates the throw and lets async paths
-  // (transcode/prewarm) short-circuit cleanly instead of leaving an
-  // unhandled rejection.
   let portAlive = true;
-  /** @type {Set<AbortController>} */
-  const portFetchControllers = new Set();
+  let converting = false;
   port.onDisconnect.addListener(() => {
     portAlive = false;
-    for (const c of portFetchControllers) c.abort();
-    portFetchControllers.clear();
-    log('[Offscreen] Port disconnected');
+    // Nobody is waiting for this conversion any more. exec runs
+    // synchronously inside the worker, so killing the worker is the only way
+    // to stop it, and it frees the queue for the next request.
+    if (converting) resetFFmpeg();
   });
   /** @param {object} msg @returns {boolean} */
   const safePost = (msg) => {
@@ -137,9 +129,9 @@ chrome.runtime.onConnect.addListener(port => {
     catch { portAlive = false; return false; }
   };
 
-  port.onMessage.addListener(async (msg) => {
+  port.onMessage.addListener((msg) => {
     if (msg?.type === 'PING') {
-      safePost({ type: 'PONG', loaded });
+      safePost({ type: 'PONG' });
       return;
     }
 
@@ -153,106 +145,37 @@ chrome.runtime.onConnect.addListener(port => {
       return;
     }
 
-    if (msg?.type === 'REVOKE_BLOB') {
-      const url = msg.blobUrl;
-      if (typeof url === 'string' && url.startsWith('blob:')) {
-        try { URL.revokeObjectURL(url); } catch { /* already gone */ }
-        blobRegistry.unregister(url);
-      }
+    if (msg?.type !== 'TRANSCODE' || typeof msg.audio !== 'string') {
+      safePost({ ok: false, error: 'invalid request' });
       return;
     }
+    const audio = msg.audio;
+    const settings = normalizeOutputSettings(msg.settings);
 
-    if (msg?.type !== 'TRANSCODE') {
-      safePost({ ok: false, error: 'Unknown message type' });
-      return;
-    }
-
-    const { srcUrl, outBase } = msg;
-    // Defense in depth: re-validate even though background already did.
-    if (!isAllowedAudioUrl(srcUrl)) {
-      safePost({ ok: false, error: 'srcUrl not allowed' });
-      return;
-    }
-
-    // Use fixed MEMFS names so no external/user-derived string ever enters
-    // ffmpeg's CLI argument list (eliminates flag/protocol/path edge cases).
-    const inName = 'in.bin';
-    const outName = 'out.wav';
-    const safeOutFilename = sanitizeFilename(`${outBase || 'audio'}.wav`);
-
-    await serializeTranscode(async () => {
-      if (!portAlive) return;
-      const fetchController = new AbortController();
-      portFetchControllers.add(fetchController);
+    transcodeQueue = transcodeQueue.then(async () => {
+      if (!portAlive) return;  // the SW gave up while this waited its turn
       try {
-        // Fetch concurrently with FFmpeg load. The fetch typically lands
-        // on Chrome's HTTP cache from the SW prefetch (no network round
-        // trip); falls back to a fresh network fetch on cache miss. Per-
-        // file caps and timeouts apply via the shared helper.
-        log('[Offscreen] Fetching:', srcUrl.substring(0, 60));
-        const [audioBuffer] = await Promise.all([
-          fetchValidatedAudio(srcUrl, { signal: fetchController.signal }),
-          loadFFmpeg(),
-        ]);
+        // Defense in depth: the SW already enforced the per-file cap.
+        const input = base64ToBytes(audio);
+        if (!input.byteLength || input.byteLength > PER_FILE_MAX_BYTES) throw new Error('input size out of range');
+        await loadFFmpeg();
         if (!portAlive) return;
-        const audioBytes = new Uint8Array(audioBuffer);
-        await ffmpeg.writeFile(inName, audioBytes);
-        await runTranscode(inName, outName);
+        converting = true;
+        let out;
+        try { out = await runTranscode(input, settings); }
+        finally { converting = false; }
 
-        const out = await ffmpeg.readFile(outName);
-        // .byteLength (view), NOT .buffer.byteLength: Emscripten can
-        // return a sub-view of HEAPU8, and Blob([out]) ships the view.
-        const outBytes = out.byteLength;
-        log('[Offscreen] Converted:', outBytes, 'bytes');
-        if (!outBytes) {
-          await cleanupFiles(inName, outName);
-          safePost({ ok: false, error: 'empty output' });
-          return;
-        }
-        // Final DoS guard if `-t 120` didn't bound output.
-        if (outBytes > OUTPUT_MAX_BYTES) {
-          await cleanupFiles(inName, outName);
-          safePost({ ok: false, error: 'output over limit' });
-          return;
-        }
-        await cleanupFiles(inName, outName);
-
-        // Blob URL handoff: bytes stay in offscreen heap until background
-        // sends REVOKE_BLOB, avoiding the ~10x bloat of marshaling
-        // Array.from(Uint8Array) + base64 through the runtime port.
-        const blob = new Blob([out], { type: 'audio/wav' });
-        const blobUrl = URL.createObjectURL(blob);
-        // Register so the LRU+TTL backstop can revoke us if the SW
-        // forgets (SW restart between speculation and click).
-        blobRegistry.register(blobUrl);
-        // If the SW disconnected during the transcode (timeout / restart),
-        // the blob URL is born orphaned: SW will never consume it and
-        // never send REVOKE_BLOB. Revoke immediately rather than waiting
-        // for the blobRegistry TTL sweep (10 min) to reclaim it.
-        if (!portAlive) {
-          try { URL.revokeObjectURL(blobUrl); } catch { /* already gone */ }
-          blobRegistry.unregister(blobUrl);
-          return;
-        }
-        const posted = safePost({
-          ok: true,
-          filename: safeOutFilename,
-          blobUrl,
-          byteLength: outBytes,
-        });
-        if (!posted) {
-          // Race lost between portAlive check and postMessage. Same cleanup.
-          try { URL.revokeObjectURL(blobUrl); } catch { /* already gone */ }
-          blobRegistry.unregister(blobUrl);
-        }
+        // Blob URL handoff: the bytes stay in this document instead of being
+        // marshaled through the port. The SW holds the port open until
+        // chrome.downloads has read the file, so the URL lives exactly that
+        // long: revoked on close, including when the SW dies.
+        const blobUrl = URL.createObjectURL(new Blob([out], { type: outputMimeType(settings) }));
+        if (portAlive) port.onDisconnect.addListener(() => URL.revokeObjectURL(blobUrl));
+        if (!safePost({ ok: true, blobUrl })) URL.revokeObjectURL(blobUrl);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         logError('[Offscreen] Transcode error:', message);
-        await cleanupFiles(inName, outName);
         safePost({ ok: false, error: message });
-      } finally {
-        fetchController.abort();
-        portFetchControllers.delete(fetchController);
       }
     });
   });

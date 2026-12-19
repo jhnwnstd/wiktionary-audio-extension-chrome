@@ -107,11 +107,21 @@ function subModesFor(mode) {
 // Returns true iff every sub-mode succeeded; caller uses this for the
 // per-panel "all downloaded" auto-flip.
 async function downloadFile(item, button) {
+  // Disabled before the first await and until the outcome is shown, so a
+  // double-click can't start a second download of the same file.
+  button.disabled = true;
   const mode = await getMode();
-  if (!mode) return false;
+  if (!mode) {
+    button.disabled = false;
+    return false;
+  }
   const subModes = subModesFor(mode);
 
-  if (subModes.includes('convert')) showFeedback(button, t.preparingConverter, 'progress');
+  showFeedback(
+    button,
+    subModes.includes('convert') ? t.preparingConverter : t.downloading,
+    'progress',
+  );
 
   const settled = await Promise.allSettled(subModes.map(m => sendDownload(item, m)));
   const okCount = settled.filter(s => s.status === 'fulfilled' && s.value?.ok).length;
@@ -140,8 +150,12 @@ async function downloadFile(item, button) {
  *   mirroring the click-each-then-all-flips direction.
  */
 async function downloadAll(items, button, pageTitle, onItemSuccess) {
+  button.disabled = true;  // see downloadFile
   const mode = await getMode();
-  if (!mode) return;
+  if (!mode) {
+    button.disabled = false;
+    return;
+  }
   const subModes = subModesFor(mode);
   const folder = batchFolderName(location.hostname, pageTitle);
 
@@ -205,6 +219,11 @@ const previewState = {
 function ensurePreviewAudio() {
   if (previewState.audio) return previewState.audio;
   const a = new Audio();
+  // CORS mode, no credentials: by default a media element sends cookies
+  // cross-site, and upload.wikimedia.org sets a SameSite=None ID cookie. It
+  // also matches the anonymous preconnect below, so that socket gets used.
+  // upload.wikimedia.org answers with Access-Control-Allow-Origin: *.
+  a.crossOrigin = 'anonymous';
   // Listeners read from previewState so the active button can swap freely.
   a.addEventListener('play', () => {
     if (previewState.button) {
@@ -450,7 +469,6 @@ export function createUI(items, pageTitle) {
   // SW caches for these URLs). Restore after dismiss sends PREFETCH_AUDIO.
   let minimized = false;
   const itemUrls = items.map(i => i.url);
-  const prefetchItems = items.map(i => ({ url: i.url, downloadName: i.downloadName }));
   /** @type {number | null} */
   let dismissTimer = null;
   let dismissed = false;
@@ -485,7 +503,7 @@ export function createUI(items, pageTitle) {
     }
     if (dismissed) {
       dismissed = false;
-      safeSendMessage({ type: 'PREFETCH_AUDIO', items: prefetchItems }, { timeoutMs: 5000 })
+      safeSendMessage({ type: 'PREFETCH_AUDIO', urls: itemUrls }, { timeoutMs: 5000 })
         .catch(() => { /* opportunistic */ });
     }
   }
@@ -542,7 +560,7 @@ export function createUI(items, pageTitle) {
     lastHiddenAt = 0;
     if (gap < VISIBILITY_REPRIME_GAP_MS) return;
     if (!isExtensionContextValid()) return;
-    safeSendMessage({ type: 'PREFETCH_AUDIO', items: prefetchItems }, { timeoutMs: 5000 })
+    safeSendMessage({ type: 'PREFETCH_AUDIO', urls: itemUrls }, { timeoutMs: 5000 })
       .catch(() => { /* opportunistic */ });
   });
 

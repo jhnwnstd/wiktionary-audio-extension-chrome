@@ -63,10 +63,7 @@
     // Fire-and-forget prefetch. Bytes usually land before the user clicks.
     safeSendMessage({
       type: 'PREFETCH_AUDIO',
-      items: audioFiles.map(item => ({
-        url: item.url,
-        downloadName: item.downloadName,
-      })),
+      urls: audioFiles.map(item => item.url),
     }, { timeoutMs: 5000 }).catch(() => { /* opportunistic */ });
   } catch (error) {
     console.error('[Wiktionary Audio] Discovery failed:', error);

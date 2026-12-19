@@ -29,7 +29,7 @@
 
       <label class="radio-container">
         <input type="radio" name="mode" value="convert" id="convert" data-testid="wad-mode-convert">
-        <span class="radio-label">Converted WAV file</span>
+        <span class="radio-label">Converted file</span>
       </label>
 
       <label class="radio-container">
@@ -39,7 +39,31 @@
     </div>
 
     <div class="warning" id="wav-warning">
-      16-bit Linear PCM, 48 kHz, mono, TPDF-dithered.
+      <div id="output-summary" data-testid="wad-output-summary">16-bit Linear PCM, 48 kHz, mono, TPDF-dithered.</div>
+      <details class="output-details" id="output-details">
+        <summary>Output settings</summary>
+        <div class="output-grid">
+          <label for="output-format">Format</label>
+          <select id="output-format" data-testid="wad-output-format">
+            <option value="wav16">WAV 16-bit (Praat)</option>
+            <option value="wav24">WAV 24-bit</option>
+            <option value="flac">FLAC (lossless)</option>
+          </select>
+
+          <label for="sample-rate">Sample rate</label>
+          <select id="sample-rate" data-testid="wad-sample-rate">
+            <option value="48000">48 kHz</option>
+            <option value="44100">44.1 kHz</option>
+            <option value="source">Source</option>
+          </select>
+
+          <label for="channels">Channels</label>
+          <select id="channels" data-testid="wad-channels">
+            <option value="1">Mono</option>
+            <option value="source">Source</option>
+          </select>
+        </div>
+      </details>
     </div>
   </div>
 
@@ -48,6 +72,6 @@
 
   <div class="credit">Language Doodad</div>
 
-  <script src="popup.js"></script>
+  <script type="module" src="popup.js"></script>
 </body>
 </html>

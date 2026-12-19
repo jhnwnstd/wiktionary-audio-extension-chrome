@@ -172,6 +172,21 @@ test.describe('download paths', { tag: '@live' }, () => {
     downloadMetrics.push({ label: 'Original click->ack', ms: Date.now() - start });
   });
 
+  // Preview loads in CORS mode without credentials, so it depends on
+  // upload.wikimedia.org sending Access-Control-Allow-Origin. If that ever
+  // stops, playback fails here rather than silently for users.
+  test('Preview plays real audio', async () => {
+    const page = await context.newPage();
+    await page.goto('https://en.wiktionary.org/wiki/water', {
+      waitUntil: 'domcontentloaded',
+      timeout: 30_000,
+    });
+    const preview = page.getByTestId('wad-preview').first();
+    await preview.waitFor({ state: 'visible', timeout: 20_000 });
+    await preview.click();
+    await expect(preview).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
+  });
+
   // Batch flow. Clicks Download All and waits for the summary "N/N Downloaded"
   // text. Proves the per-page subfolder + fan-out work end-to-end against real
   // Wikimedia. Sized at 30s per item; en/water typically has 2-5 audio items.
@@ -217,13 +232,9 @@ test.describe('download paths', { tag: '@live' }, () => {
     // blob: URL named *.wav, the Original path a data: URL named *.ogg, so
     // one assertion distinguishes them and cannot be raced.
     //
-    // The earlier version of this test watched for the transient
-    // "Converting..." label instead, and that has not been reliable since
-    // speculative transcoding landed: when the WAV is already cached by the
-    // time the user clicks, the label lives single-digit milliseconds
-    // (measured at ~7ms), far below the first assertion poll. It failed on
-    // every scheduled CI run while passing locally, where the click usually
-    // beats the speculative transcode and the label lasts ~1.4s.
+    // The transient "Converting..." label is not asserted: with the bytes
+    // prefetched and FFmpeg prewarmed, it can live a few milliseconds,
+    // below the assertion poll interval.
     let [sw] = context.serviceWorkers();
     if (!sw) sw = await context.waitForEvent('serviceworker');
     await sw.evaluate(() => {
@@ -318,42 +329,6 @@ test.describe('download paths', { tag: '@live' }, () => {
     // blob: the FFmpeg output.
     expect(got.find((d) => d.filename.endsWith('_raw.wav'))?.scheme).toBe('data');
     expect(got.find((d) => d.filename.endsWith('_48k-mono.wav'))?.scheme).toBe('blob');
-  });
-
-  // Regression: in Convert/Both mode, background should speculatively
-  // transcode the top item once prefetch settles. Verifies the wiring via
-  // the introspection hook; the user-facing Convert click test above
-  // covers the consumption path.
-  test('Convert mode triggers speculative transcode of top item', async () => {
-    const extensionId = await getExtensionId(context);
-    const popup = await context.newPage();
-    await popup.goto(`chrome-extension://${extensionId}/popup.html`);
-    await popup.getByTestId('wad-mode-convert').check();
-    await expect
-      .poll(async () => popup.evaluate(async () => (await chrome.storage.sync.get('mode')).mode))
-      .toBe('convert');
-    await popup.close();
-
-    const page = await context.newPage();
-    await page.goto('https://en.wiktionary.org/wiki/water', {
-      waitUntil: 'domcontentloaded',
-      timeout: 30_000,
-    });
-    await page.getByTestId('wad-panel').waitFor({ state: 'visible', timeout: 15_000 });
-
-    let [sw] = context.serviceWorkers();
-    if (!sw) sw = await context.waitForEvent('serviceworker');
-
-    // Poll until the speculative path has either produced a cached WAV
-    // (transcodedCount > 0) or is in flight (transcodeInflight > 0).
-    // Either state proves the wiring fired; consuming the WAV is verified
-    // by the Convert download test above.
-    await expect
-      .poll(async () => sw.evaluate(() => {
-        const s = globalThis._wadInspectAudioCache();
-        return s.transcodedCount + s.transcodeInflight.length;
-      }), { timeout: 60_000 })
-      .toBeGreaterThan(0);
   });
 });
 

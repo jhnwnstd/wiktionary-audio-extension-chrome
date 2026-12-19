@@ -39,8 +39,10 @@ export function truncateToBytes(s, maxBytes) {
 export function sanitizeFilename(filename) {
   if (typeof filename !== 'string' || !filename) return 'audio';
 
+  // Input is always a filename, never a URL, so `?` is replaced below like
+  // any other forbidden character. Splitting on it as if it began a query
+  // string cut real titles short ("what?.wav" saved as "what").
   let s = filename
-    .split('?')[0].split('#')[0]
     .replace(FORBIDDEN_CHARS_RE, '_')
     .replace(/\s+/g, ' ')
     // Strip leading dots AND spaces in one pass. Earlier the two strip

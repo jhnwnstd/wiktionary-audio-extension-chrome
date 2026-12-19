@@ -18,6 +18,25 @@ const waterFixture = fs.readFileSync(
 const WATER_URL = 'https://en.wiktionary.org/wiki/water';
 
 /**
+ * A mono 16-bit PCM WAV of a 440 Hz tone: real audio for FFmpeg to convert
+ * without touching the network.
+ * @param {number} seconds
+ * @param {number} rate
+ */
+function toneWav(seconds, rate) {
+  const n = Math.round(seconds * rate);
+  const b = Buffer.alloc(44 + n * 2);
+  b.write('RIFF', 0); b.writeUInt32LE(36 + n * 2, 4); b.write('WAVEfmt ', 8);
+  b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
+  b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate * 2, 28); b.writeUInt16LE(2, 32);
+  b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(n * 2, 40);
+  for (let i = 0; i < n; i++) {
+    b.writeInt16LE(Math.round(8000 * Math.sin((2 * Math.PI * 440 * i) / rate)), 44 + i * 2);
+  }
+  return b;
+}
+
+/**
  * Build a canned Action API response (formatversion=2, so pages is an array).
  * @param {Array<{title: string, url: string, mime?: string, mediatype?: string}>} entries
  */
@@ -419,6 +438,8 @@ test.describe('content script audio discovery', () => {
 
     const downloadBtn = page.getByTestId('wad-download').first();
     await downloadBtn.click();
+    await expect(downloadBtn).toHaveText('Downloading...');
+    await expect(downloadBtn).toBeDisabled();
 
     // Minimize while the click-path fetch is in flight (~500 ms in);
     // the dismiss timer (2 s) will fire ~2.5 s into the fetch.
@@ -709,6 +730,148 @@ test.describe('content script audio discovery', () => {
 
     const captured = await sw.evaluate(() => globalThis.__wadDownloads);
     expect(captured).toEqual(['english_water_Speaker_raw.wav']);
+  });
+
+  // Regression: in Original mode the button used to stay enabled while the
+  // request ran, so a double-click started two downloads and Chrome saved
+  // the second copy as "... (1).ogg".
+  test('Original: a double-click saves the file once', async () => {
+    const AUDIO_URL = 'https://upload.wikimedia.org/x/En-us-water.ogg';
+    const FAKE_OGG = Buffer.from([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00]);
+    await context.route(AUDIO_URL, (route) => route.fulfill({ status: 200, contentType: 'audio/ogg', body: FAKE_OGG }));
+    await context.route('**/w/api.php**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(actionApiResponse([{ title: 'File:En-us-water.ogg', url: AUDIO_URL }])),
+      })
+    );
+
+    let [sw] = context.serviceWorkers();
+    if (!sw) sw = await context.waitForEvent('serviceworker');
+    await sw.evaluate(() => {
+      globalThis.__wadDownloadCount = 0;
+      const orig = chrome.downloads.download;
+      chrome.downloads.download = function (opts, cb) {
+        globalThis.__wadDownloadCount++;
+        return orig.call(this, opts, cb);
+      };
+    });
+
+    const page = await context.newPage();
+    await page.goto(WATER_URL);
+    const btn = page.getByTestId('wad-download').first();
+    await btn.dblclick();
+    await expect(btn).toContainText(/Downloaded/, { timeout: 15_000 });
+    // Give a second request, if one had started, time to reach the SW.
+    await page.waitForTimeout(1000);
+    expect(await sw.evaluate(() => globalThis.__wadDownloadCount)).toBe(1);
+  });
+
+  // PRIVACY.md promises requests go out without cookies. Preview plays
+  // through a media element in the page, which by default sends cookies
+  // cross-site; upload.wikimedia.org sets a SameSite=None WMF-Uniq ID cookie.
+  test('Preview plays without sending cookies to upload.wikimedia.org', async () => {
+    const AUDIO_URL = 'https://upload.wikimedia.org/x/En-us-water.wav';
+    await context.addCookies([{
+      name: 'WMF-Uniq', value: 'tracker', domain: 'upload.wikimedia.org', path: '/',
+      secure: true, httpOnly: true, sameSite: 'None',
+    }]);
+    /** @type {string[]} */
+    const cookies = [];
+    let hits = 0;
+    const wav = toneWav(1, 8000);
+    await context.route(AUDIO_URL, async (route) => {
+      hits++;
+      const sent = (await route.request().allHeaders()).cookie;
+      if (sent) cookies.push(sent);
+      await route.fulfill({
+        status: 200,
+        contentType: 'audio/wav',
+        headers: { 'access-control-allow-origin': '*' },
+        body: wav,
+      });
+    });
+    await context.route('**/w/api.php**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(actionApiResponse([{ title: 'File:En-us-water.wav', url: AUDIO_URL, mime: 'audio/wav' }])),
+      })
+    );
+
+    const page = await context.newPage();
+    await page.goto(WATER_URL);
+    const preview = page.getByTestId('wad-preview').first();
+    await preview.click();
+    await expect(preview).toHaveAttribute('aria-pressed', 'true', { timeout: 10_000 });
+    expect(hits).toBeGreaterThan(0);
+    expect(cookies).toEqual([]);
+  });
+
+  // Convert end to end against the real vendored FFmpeg core, offline. The
+  // WAV must land on disk with the fixed recipe (48 kHz, mono, 16-bit PCM)
+  // under the `_48k-mono` name, and the blob URL the offscreen document
+  // handed out must be revoked once the download has completed: the SW
+  // closes the request's port, and offscreen ties the URL to that port.
+  test('Convert: WAV lands with the fixed recipe and its blob URL is revoked after', async () => {
+    test.setTimeout(90_000);
+    const AUDIO_URL = 'https://upload.wikimedia.org/x/LL-Q1860_%28eng%29-Speaker-water.wav';
+    await context.route(AUDIO_URL, (route) =>
+      route.fulfill({ status: 200, contentType: 'audio/wav', body: toneWav(1, 8000) })
+    );
+    await context.route('**/w/api.php**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(actionApiResponse([
+          { title: 'File:LL-Q1860_(eng)-Speaker-water.wav', url: AUDIO_URL, mime: 'audio/wav' },
+        ])),
+      })
+    );
+
+    let [sw] = context.serviceWorkers();
+    if (!sw) sw = await context.waitForEvent('serviceworker');
+    await sw.evaluate(async () => {
+      await chrome.storage.sync.set({ mode: 'convert' });
+      globalThis.__wadDownloads = [];
+      const orig = chrome.downloads.download;
+      chrome.downloads.download = async function (opts) {
+        const id = await orig.call(this, opts);
+        globalThis.__wadDownloads.push({ id, filename: opts.filename, url: opts.url });
+        return id;
+      };
+    });
+
+    const page = await context.newPage();
+    await page.goto(WATER_URL);
+    const btn = page.getByTestId('wad-download').first();
+    await btn.click();
+    await expect(btn).toContainText(/Downloaded/, { timeout: 60_000 });
+
+    const [saved] = await sw.evaluate(() => globalThis.__wadDownloads);
+    expect(saved.filename).toBe('english_water_Speaker_48k-mono.wav');
+    expect(saved.url).toMatch(/^blob:chrome-extension:/);
+
+    // The bytes on disk are FFmpeg's output, not the 8 kHz source.
+    const [item] = await sw.evaluate((id) => chrome.downloads.search({ id }), saved.id);
+    const wav = fs.readFileSync(item.filename);
+    expect(wav.toString('latin1', 0, 4)).toBe('RIFF');
+    expect(wav.toString('latin1', 8, 12)).toBe('WAVE');
+    expect(wav.readUInt16LE(20)).toBe(1);      // PCM
+    expect(wav.readUInt16LE(22)).toBe(1);      // mono
+    expect(wav.readUInt32LE(24)).toBe(48000);  // sample rate
+    expect(wav.readUInt16LE(34)).toBe(16);     // bits per sample
+
+    // Blob URLs are scoped to the extension origin, so an extension page can
+    // resolve one minted by the offscreen document until it is revoked.
+    const extensionId = sw.url().split('/')[2];
+    const probe = await context.newPage();
+    await probe.goto(`chrome-extension://${extensionId}/popup.html`);
+    await expect.poll(
+      () => probe.evaluate((u) => fetch(u).then(() => 'live', () => 'revoked'), saved.url),
+      { timeout: 5_000 },
+    ).toBe('revoked');
   });
 
   test('renders nothing when no audio is discovered', async () => {

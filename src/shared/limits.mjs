@@ -5,15 +5,14 @@
 // is anomalous or hostile.
 export const PER_FILE_MAX_BYTES = 5 * 1024 * 1024;
 
-// Offscreen-local output cap; PCM expands lossy sources so it's larger
-// than the input cap. Invariant `OUTPUT > PER_FILE` asserted by tests.
-export const OUTPUT_MAX_BYTES = 16 * 1024 * 1024;
+// Offscreen-local output cap; PCM expands lossy sources, and 120 s of
+// 24-bit stereo 48 kHz WAV is ~34.6 MB. Invariant `OUTPUT > PER_FILE`
+// asserted by tests.
+export const OUTPUT_MAX_BYTES = 40 * 1024 * 1024;
 
-// Prefetch (raw bytes) cache. Bounded LRU; lost on SW restart.
+// Prefetch (raw bytes) cache. Bounded LRU; lost on SW restart. One page's
+// prefetch also stops at this many bytes (see prefetchAudio).
 export const PREFETCH_CACHE_MAX_BYTES = 20 * 1024 * 1024;
-
-// Transcoded WAV cache. ~96 KB/s mono PCM -> 20 MB ≈ 3 minutes of output.
-export const TRANSCODED_CACHE_MAX_BYTES = 20 * 1024 * 1024;
 
 // Prefetch worker pool size. 3 stays well under Chrome's per-host limit.
 export const PREFETCH_CONCURRENCY = 3;
@@ -30,7 +29,9 @@ export const DISMISSED_URLS_MAX = 512;
 // Bound the audio fetch so a stalled connection can't pin an inflight entry
 // (and the download claim guarding it) open indefinitely.
 export const AUDIO_FETCH_TIMEOUT_MS = 30_000;
-// Offscreen port budget for a full fetch + FFmpeg cold load + exec.
+// One deadline for offscreen document startup + FFmpeg cold load + exec.
+// Closing the port at this deadline also stops the conversion in offscreen.js.
+// The audio fetch comes before it and is bounded separately.
 export const TRANSCODE_TIMEOUT_MS = 90_000;
 // chrome.downloads.download resolves on initiation, not completion; this
 // bounds the wait for the terminal state.
@@ -41,4 +42,4 @@ const MESSAGE_SLACK_MS = 5_000;
 export const ORIGINAL_MESSAGE_TIMEOUT_MS =
   AUDIO_FETCH_TIMEOUT_MS + DOWNLOAD_WAIT_TIMEOUT_MS + MESSAGE_SLACK_MS;
 export const CONVERT_MESSAGE_TIMEOUT_MS =
-  TRANSCODE_TIMEOUT_MS + DOWNLOAD_WAIT_TIMEOUT_MS + MESSAGE_SLACK_MS;
+  AUDIO_FETCH_TIMEOUT_MS + TRANSCODE_TIMEOUT_MS + DOWNLOAD_WAIT_TIMEOUT_MS + MESSAGE_SLACK_MS;

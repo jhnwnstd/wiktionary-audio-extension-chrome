@@ -104,11 +104,11 @@ test.describe('download path baselines', { tag: '@profile' }, () => {
       }
     }
     console.log(`\n========= Convert click->ack cold (n=${TRIALS}) =========`);
-    console.log(row('Convert cold (click before speculative)', stats(samples)));
+    console.log(row('Convert cold (fresh context)', stats(samples)));
     console.log('  per-trial:', samples);
   });
 
-  test('Convert click-to-ack warm (post-speculative) @profile', async () => {
+  test('Convert click-to-ack warm @profile', async () => {
     test.setTimeout(600_000);
     const samples = [];
     for (let i = 0; i < TRIALS; i++) {
@@ -117,19 +117,15 @@ test.describe('download path baselines', { tag: '@profile' }, () => {
         await setMode(ctx, 'convert');
         const page = await ctx.newPage();
         await page.goto(WATER_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-        await page.getByTestId('wad-panel').waitFor({ state: 'visible', timeout: 20_000 });
+        const buttons = page.getByTestId('wad-download');
+        await buttons.nth(1).waitFor({ state: 'visible', timeout: 20_000 });
 
-        // Wait for the speculative transcode to populate the cache before
-        // clicking. This is what a real user does: read the panel for a
-        // moment, then click. We model "moment" as "transcodedCache > 0".
-        let [sw] = ctx.serviceWorkers();
-        if (!sw) sw = await ctx.waitForEvent('serviceworker');
-        await expect
-          .poll(async () => sw.evaluate(() => globalThis._wadInspectAudioCache().transcodedCount), { timeout: 60_000 })
-          .toBeGreaterThan(0);
+        // Convert the first row untimed so FFmpeg is loaded, then time the
+        // second: the click a user makes after their first download.
+        await buttons.first().click();
+        await expect(buttons.first()).toContainText(/Downloaded/, { timeout: 120_000 });
 
-        const btn = page.getByTestId('wad-download').first();
-        await btn.waitFor({ state: 'visible', timeout: 5_000 });
+        const btn = buttons.nth(1);
         const t0 = Date.now();
         await btn.click();
         await expect(btn).toContainText(/Downloaded/, { timeout: 30_000 });
@@ -139,7 +135,7 @@ test.describe('download path baselines', { tag: '@profile' }, () => {
       }
     }
     console.log(`\n========= Convert click->ack warm (n=${TRIALS}) =========`);
-    console.log(row('Convert warm (speculative cache hit)', stats(samples)));
+    console.log(row('Convert warm (second row)', stats(samples)));
     console.log('  per-trial:', samples);
   });
 });

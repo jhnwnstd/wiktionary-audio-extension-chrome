@@ -90,6 +90,31 @@ input[type="radio"]:focus-visible {
 }
 .warning.show { display: block; }
 
+.output-details {
+  margin-top: 6px;
+}
+.output-details summary {
+  cursor: pointer;
+  font-weight: 500;
+  user-select: none;
+}
+.output-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 8px;
+  align-items: center;
+  margin-top: 8px;
+}
+.output-grid select {
+  width: 100%;
+  padding: 3px 6px;
+  border: 1px solid #e6cf85;
+  border-radius: 4px;
+  background: #fff;
+  color: #333;
+  font: inherit;
+}
+
 .status {
   margin-top: 16px;
   padding: 8px;

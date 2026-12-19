@@ -5,18 +5,17 @@
 import {
   PREFETCH_CACHE_MAX_BYTES,
   PREFETCH_CONCURRENCY,
-  TRANSCODED_CACHE_MAX_BYTES,
   DISMISSED_URLS_MAX,
   TRANSCODE_TIMEOUT_MS,
   DOWNLOAD_WAIT_TIMEOUT_MS,
 } from './shared/limits.mjs';
 import { isAllowedAudioUrl } from './shared/audio-allowlist.mjs';
-import { sanitizeFilename } from './shared/sanitize-filename.mjs';
 import { pathWithFolder } from './shared/paths.mjs';
 import { ByteBoundedCache } from './shared/byte-bounded-cache.mjs';
 import { fetchValidatedAudio } from './shared/fetch-audio.mjs';
 import { arrayBufferToBase64 } from './shared/base64.mjs';
-import { originalDownloadName, convertedBaseName } from './shared/download-names.mjs';
+import { originalDownloadName, convertedDownloadName } from './shared/download-names.mjs';
+import { DEFAULT_OUTPUT_SETTINGS, normalizeOutputSettings } from './shared/output-settings.mjs';
 import { createDownloadClaims } from './shared/download-claims.mjs';
 
 const DEBUG = false;
@@ -24,47 +23,39 @@ const log = DEBUG ? console.log.bind(console) : () => {};
 const logError = console.error.bind(console);
 
 /**
- * Open an offscreen port, run `handler(port, settle)`, settle exactly once.
- * Settled on timeout OR port.onDisconnect, so a crashed offscreen doesn't
- * leave the caller hanging for the full timeout.
+ * Send one request to the offscreen document on a fresh port and resolve
+ * with its reply. Rejects on timeout or if the offscreen side goes away
+ * first, closing the port either way. On success the port is closed too,
+ * unless `keepOpen`: then the caller owns it, and closing it is what tells
+ * offscreen the reply's blob URL is no longer needed.
  *
- * @template T
+ * @param {object} message
  * @param {number} timeoutMs
- * @param {(port: any, settle: (ok: boolean, value?: any) => void) => void} handler
- * @returns {Promise<T>}
+ * @param {boolean} [keepOpen]
+ * @returns {Promise<{ reply: any, port: any }>}
  */
-function withOffscreenPort(timeoutMs, handler) {
+function offscreenRequest(message, timeoutMs, keepOpen = false) {
   return new Promise((resolve, reject) => {
     const port = chrome.runtime.connect({ name: 'ffmpeg' });
-    let settled = false;
-    const settle = (ok, value) => {
-      if (settled) return;
-      settled = true;
+    /** @param {Error} err */
+    const fail = (err) => {
       clearTimeout(timer);
-      port.disconnect();
-      if (ok) resolve(value);
-      else reject(value instanceof Error ? value : new Error(String(value)));
+      try { port.disconnect(); } catch { /* already gone */ }
+      reject(err);
     };
-    const timer = setTimeout(() => settle(false, new Error(`port timeout (${timeoutMs}ms)`)), timeoutMs);
+    const timer = setTimeout(() => fail(new Error(`offscreen timeout (${timeoutMs}ms)`)), timeoutMs);
     port.onDisconnect.addListener(() => {
-      const why = chrome.runtime.lastError?.message || 'offscreen disconnected';
-      settle(false, new Error(why));
+      fail(new Error(chrome.runtime.lastError?.message || 'offscreen disconnected'));
     });
-    try {
-      handler(port, settle);
-    } catch (err) {
-      settle(false, err);
-    }
-  });
-}
-
-/** @param {number} [timeoutMs] @returns {Promise<void>} */
-function pingOffscreen(timeoutMs = 3000) {
-  return withOffscreenPort(timeoutMs, (port, settle) => {
-    port.onMessage.addListener((msg) => {
-      if (msg?.type === 'PONG') settle(true);
+    port.onMessage.addListener((/** @type {any} */ reply) => {
+      clearTimeout(timer);
+      if (!keepOpen) port.disconnect();
+      resolve({ reply, port });
     });
-    port.postMessage({ type: 'PING' });
+    // A synchronous throw would otherwise reject without fail(), leaving the
+    // timer and port alive until the timeout.
+    try { port.postMessage(message); }
+    catch (err) { fail(err instanceof Error ? err : new Error(String(err))); }
   });
 }
 
@@ -88,8 +79,7 @@ async function ensureOffscreen() {
   // Retry: createDocument can return before the module is ready to respond.
   for (let attempt = 1; attempt <= 4; attempt++) {
     try {
-      await pingOffscreen(3000);
-      log('[Background] Offscreen ready (attempt', attempt + ')');
+      await offscreenRequest({ type: 'PING' }, 3000);
       return;
     } catch {
       log('[Background] Ping attempt', attempt, 'failed, retrying...');
@@ -99,69 +89,41 @@ async function ensureOffscreen() {
   throw new Error('Offscreen document failed to respond after retries');
 }
 
-// Load the FFmpeg wasm core without transcoding. Fired on popup-open or
-// prefetch-settle when mode is Convert/Both so the ~350-650 ms cold start
-// overlaps user-think time. Fire-and-forget; cold load on first click is
-// the fallback.
-async function prewarmFFmpeg() {
-  log('[Background] Pre-warming FFmpeg...');
+// Load the FFmpeg wasm core without transcoding when the mode will need it.
+// Fired on page discovery and popup open so the ~350-650 ms cold start
+// overlaps user-think time. Opportunistic: a cold load on first click is the
+// fallback, so callers ignore failures.
+async function prewarmIfConverting() {
+  const { mode } = await chrome.storage.sync.get({ mode: 'original' });
+  if (mode !== 'convert' && mode !== 'both') return;
   await ensureOffscreen();
-  try {
-    await withOffscreenPort(30000, (port, settle) => {
-      port.onMessage.addListener((msg) => {
-        if (msg?.type === 'PREWARMED') settle(true);
-      });
-      port.postMessage({ type: 'PREWARM' });
-    });
-  } catch { /* opportunistic */ }
+  await offscreenRequest({ type: 'PREWARM' }, 30_000);
 }
 
 /**
- * Send a TRANSCODE request to the offscreen FFmpeg worker. `srcUrl` is a
- * Wikimedia allowlisted https URL; offscreen fetches it (typically served
- * by Chrome's HTTP cache from our earlier SW prefetch, no second network
- * round-trip). Only the URL travels over the runtime port; a blob URL
- * pointing to the WAV output comes back.
+ * Convert validated audio bytes to WAV in the offscreen document, which has
+ * no network access of its own. Ports carry JSON, so the bytes travel as
+ * base64; the WAV comes back as a blob URL instead, since it is larger. The
+ * caller must call `release` once chrome.downloads is done with that URL;
+ * offscreen revokes it then, or as soon as this worker dies.
  *
- * @param {string} srcUrl
- * @param {string} baseName  filename without extension; offscreen appends `.wav`
- * @returns {Promise<{ filename: string, blobUrl: string, byteLength: number }>}
+ * @param {ArrayBuffer} bytes
+ * @param {import('./shared/output-settings.mjs').OutputSettings} settings
+ * @returns {Promise<{ blobUrl: string, release: () => void }>}
  */
-async function transcodeToWav(srcUrl, baseName) {
-  log('[Background] Starting transcode...');
+async function transcodeToWav(bytes, settings) {
+  // One deadline for document startup and the conversion together, so the
+  // panel's budget (CONVERT_MESSAGE_TIMEOUT_MS) can count on it.
+  const deadline = Date.now() + TRANSCODE_TIMEOUT_MS;
   await ensureOffscreen();
-
-  return withOffscreenPort(TRANSCODE_TIMEOUT_MS, (port, settle) => {
-    port.onMessage.addListener((msg) => {
-      if (!msg?.ok) {
-        settle(false, new Error(msg?.error || 'Transcode failed'));
-        return;
-      }
-      if (typeof msg.blobUrl !== 'string' || !msg.blobUrl.startsWith('blob:')) {
-        settle(false, new Error('Invalid blob URL from conversion'));
-        return;
-      }
-      // Re-sanitize on receive: defense in depth against an offscreen
-      // drift slipping a path-traversal segment into chrome.downloads.
-      settle(true, {
-        filename: sanitizeFilename(msg.filename),
-        blobUrl: msg.blobUrl,
-        byteLength: msg.byteLength || 0,
-      });
-    });
-    port.postMessage({ type: 'TRANSCODE', srcUrl, outBase: baseName });
-  });
-}
-
-// Fire-and-forget: release an offscreen-owned Blob URL. Best-effort cleanup.
-/** @param {string} blobUrl */
-function revokeBlobInOffscreen(blobUrl) {
-  if (typeof blobUrl !== 'string' || !blobUrl.startsWith('blob:')) return;
-  try {
-    const port = chrome.runtime.connect({ name: 'ffmpeg' });
-    port.postMessage({ type: 'REVOKE_BLOB', blobUrl });
-    port.disconnect();
-  } catch { /* opportunistic */ }
+  const message = { type: 'TRANSCODE', audio: arrayBufferToBase64(bytes), settings };
+  const { reply, port } = await offscreenRequest(message, Math.max(0, deadline - Date.now()), true);
+  const release = () => port.disconnect();
+  if (!reply?.ok || typeof reply.blobUrl !== 'string' || !reply.blobUrl.startsWith('blob:')) {
+    release();
+    throw new Error(reply?.error || 'Transcode failed');
+  }
+  return { blobUrl: reply.blobUrl, release };
 }
 
 // Prefetched audio bytes, populated on PREFETCH_AUDIO. SW-restart loses it;
@@ -169,59 +131,20 @@ function revokeBlobInOffscreen(blobUrl) {
 /** @type {ByteBoundedCache<ArrayBuffer>} */
 const audioCache = new ByteBoundedCache(PREFETCH_CACHE_MAX_BYTES);
 
-// .controller lets PANEL_DISMISSED abort in-flight prefetches; .done lets
-// the click path await an in-flight prefetch instead of issuing a redundant
-// fetch. Which fetches are abortable is decided by `claims`, not per entry.
-/** @type {Map<string, { controller: AbortController, done: Promise<void> }>} */
-const inflightPrefetches = new Map();
+// One entry per URL being fetched, prefetch or click. .controller lets
+// PANEL_DISMISSED abort it; .done lets a second caller share it.
+/** @type {Map<string, { controller: AbortController, done: Promise<ArrayBuffer | null> }>} */
+const inflightFetches = new Map();
 
 // URLs a user-initiated download currently owns. dismissUrls consults this;
 // see src/shared/download-claims.mjs for why it exists and why it refcounts.
 const claims = createDownloadClaims();
 
-// Speculatively transcoded WAVs, keyed by source URL. `transcodeInflight`
-// dedupes concurrent transcodes (user click vs speculative) so they share
-// one ffmpeg.exec. Eviction revokes the blob URL automatically via the
-// onEvict callback — UNLESS a user-initiated download currently holds a
-// claim on that URL, in which case revocation is deferred until the last
-// claim releases (preventing LRU-eviction use-after-free while Chrome reads
-// the blob).
-/** @typedef {{ url: string, blobUrl: string, filename: string, byteLength: number }} TranscodedEntry */
-/** @type {Map<string, string[]>} */
-const deferredRevokes = new Map();
-
-/** @param {string} url @param {string} blobUrl */
-function deferRevoke(url, blobUrl) {
-  const list = deferredRevokes.get(url);
-  if (list) list.push(blobUrl);
-  else deferredRevokes.set(url, [blobUrl]);
-}
-
-/** @param {string} url */
-function flushDeferredRevokes(url) {
-  const list = deferredRevokes.get(url);
-  if (!list) return;
-  deferredRevokes.delete(url);
-  for (const blobUrl of list) revokeBlobInOffscreen(blobUrl);
-}
-
-/** @type {ByteBoundedCache<TranscodedEntry>} */
-const transcodedCache = new ByteBoundedCache(
-  TRANSCODED_CACHE_MAX_BYTES,
-  entry => {
-    if (claims.has(entry.url)) deferRevoke(entry.url, entry.blobUrl);
-    else revokeBlobInOffscreen(entry.blobUrl);
-  },
-);
-
-/** @type {Map<string, Promise<TranscodedEntry>>} */
-const transcodeInflight = new Map();
-
-// Tombstones for dismissed URLs. FFmpeg.wasm has no abort, so a speculative
-// transcode in flight when dismissal arrives runs to completion; this guard
-// keeps its result from repopulating the cleared cache. A subsequent
-// PREFETCH_AUDIO or DOWNLOAD_AUDIO clears the tombstone. Set iterates in
-// insertion order → front-of-set = oldest, for the LRU cap.
+// Tombstones for dismissed URLs. An abort can lose the race with a fetch
+// that has already delivered its bytes; this guard keeps those bytes from
+// repopulating the cache dismissal just cleared. A subsequent PREFETCH_AUDIO
+// or DOWNLOAD_AUDIO clears the tombstone. Set iterates in insertion order, so
+// the front of the set is the oldest entry, for the LRU cap.
 /** @type {Set<string>} */
 const dismissedUrls = new Set();
 
@@ -237,244 +160,77 @@ function dismissUrl(url) {
   dismissedUrls.add(url);
 }
 
-/** @param {string} url @returns {TranscodedEntry | null} */
-function peekTranscoded(url) {
-  return transcodedCache.peek(url);
-}
-
-// Single ingress to transcodedCache. Always returns the LIVE entry the
-// caller may safely hand to chrome.downloads, or null if speculative work
-// was discarded. Never returns an already-revoked blob URL.
 /**
- * @param {string} url
- * @param {string} filename
- * @param {string} blobUrl
- * @param {number} byteLength
- * @returns {TranscodedEntry | null}
- */
-function addTranscoded(url, filename, blobUrl, byteLength) {
-  const existing = transcodedCache.peek(url);
-  if (existing) {
-    revokeBlobInOffscreen(blobUrl);
-    return existing;
-  }
-  const claimed = claims.has(url);
-  if (dismissedUrls.has(url)) {
-    if (!claimed) {
-      revokeBlobInOffscreen(blobUrl);
-      return null;
-    }
-    dismissedUrls.delete(url);
-  }
-  /** @type {TranscodedEntry} */
-  const entry = { url, blobUrl, filename, byteLength };
-  const stored = transcodedCache.set(url, entry, byteLength);
-  if (!stored) {
-    // Oversized relative to cache cap: if a download owns this URL, keep
-    // the blob alive until its last claim releases; otherwise revoke now.
-    if (claimed) {
-      deferRevoke(url, blobUrl);
-      return entry;
-    }
-    revokeBlobInOffscreen(blobUrl);
-    return null;
-  }
-  return entry;
-}
-
-// Transcode `url` to WAV and cache. Returns cached entry if present;
-// otherwise shares one ffmpeg.exec across concurrent callers via
-// transcodeInflight. The https URL is passed straight to offscreen
-// (MV3 SW lacks URL.createObjectURL, so no SW-side Blob handoff);
-// offscreen's fetch typically hits Chrome's HTTP cache from prefetch.
-/**
- * @param {string} url  cache key
- * @param {string} baseName
- * @returns {Promise<TranscodedEntry>}
- */
-async function transcodeForUrl(url, baseName) {
-  const pre = peekTranscoded(url);
-  if (pre) return pre;
-
-  const existing = transcodeInflight.get(url);
-  if (existing) return existing;
-
-  const promise = (async () => {
-    const result = await transcodeToWav(url, baseName);
-    const live = addTranscoded(url, result.filename, result.blobUrl, result.byteLength);
-    if (!live) throw new Error('transcode discarded');
-    return live;
-  })();
-  transcodeInflight.set(url, promise);
-  try {
-    return await promise;
-  } finally {
-    transcodeInflight.delete(url);
-  }
-}
-
-// Speculative WAV transcode of the top item once prefetch lands. Skipped
-// if already cached, already in flight, or not yet prefetched (no engaged-
-// user signal yet, and we don't want to fetch just to speculate).
-/** @param {string} url @param {string} downloadName */
-async function triggerSpeculativeTranscode(url, downloadName) {
-  if (transcodedCache.has(url)) return;
-  if (transcodeInflight.has(url)) return;
-  if (!audioCache.has(url)) return;
-
-  const baseName = sanitizeFilename(convertedBaseName(downloadName));
-  log('[Background] Speculative transcode:', baseName);
-  try {
-    await transcodeForUrl(url, baseName);
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    logError('[Background] Speculative transcode failed:', msg);
-  }
-}
-
-/** Peek with LRU recency refresh; entry stays cached for the next click.
- * @param {string} url @returns {ArrayBuffer | null} */
-function peekCached(url) {
-  return audioCache.peek(url);
-}
-
-// Single ingress to audioCache. dismissedUrls guard handles the abort-vs-
-// completion race deterministically. ByteBoundedCache enforces the cap.
-/** @param {string} url @param {ArrayBuffer} bytes */
-function addToCache(url, bytes) {
-  if (audioCache.has(url)) return;
-  if (dismissedUrls.has(url)) return;
-  audioCache.set(url, bytes, bytes.byteLength);
-}
-
-// Cache hit, await in-flight prefetch, or do our own validated fetch.
-// Used by the Original-mode click path so chrome.downloads only ever
-// writes pre-validated bytes (via data URL); chrome.downloads never
-// issues its own network fetch for audio. Returns null on any failure.
-/**
+ * The one way audio bytes are fetched: cached bytes, else the fetch already
+ * in flight for this URL, else a new validated fetch (allowlist, redirect
+ * target, Content-Type, size; see shared/fetch-audio.mjs). Sharing means the
+ * prefetch pool and a click never fetch one URL twice, and PANEL_DISMISSED
+ * always has exactly one controller to abort. Resolves to null on failure.
  * @param {string} url
  * @returns {Promise<ArrayBuffer | null>}
  */
-async function ensureValidatedBytes(url) {
-  let cached = peekCached(url);
-  if (cached) return cached;
-  const inflight = inflightPrefetches.get(url);
-  if (inflight) {
-    await inflight.done;
-    cached = peekCached(url);
-    if (cached) return cached;
-  }
-  // No cache and nothing in flight; fetch it ourselves. Register an
-  // inflight entry so a concurrent second click on the same URL shares
-  // this fetch via the await branch above. The caller holds a download
-  // claim, which is what keeps PANEL_DISMISSED from aborting this.
+function audioBytes(url) {
+  const cached = audioCache.peek(url);
+  if (cached) return Promise.resolve(cached);
+  const inflight = inflightFetches.get(url);
+  if (inflight) return inflight.done;
   const controller = new AbortController();
-  /** @type {(value?: void) => void} */
-  let resolveDone = () => {};
-  const done = new Promise(r => { resolveDone = r; });
-  inflightPrefetches.set(url, { controller, done });
-  try {
-    const bytes = await fetchValidatedAudio(url, { signal: controller.signal });
-    addToCache(url, bytes);
-    return bytes;
-  } catch {
-    return null;
-  } finally {
-    inflightPrefetches.delete(url);
-    resolveDone();
-  }
+  const done = fetchValidatedAudio(url, { signal: controller.signal })
+    .then((bytes) => {
+      // A dismissal that lands after the bytes did leaves a tombstone, which
+      // keeps them out of the cache; the caller still gets them.
+      if (!dismissedUrls.has(url)) audioCache.set(url, bytes, bytes.byteLength);
+      return bytes;
+    }, () => null)
+    .finally(() => inflightFetches.delete(url));
+  inflightFetches.set(url, { controller, done });
+  return done;
 }
 
-// Fetch a batch with bounded concurrency, stash bytes in audioCache, and
-// fire a speculative top-item transcode if mode is Convert/Both. Best-
-// effort throughout; per-URL failures are swallowed.
-/** @param {Array<{ url: string, downloadName: string }>} items */
-async function prefetchAudio(items) {
-  if (!Array.isArray(items) || !items.length) return;
+// Fetch the page's audio into audioCache with bounded concurrency, and
+// pre-warm FFmpeg if the mode will convert. Best effort throughout.
+/** @param {unknown[]} urls */
+async function prefetchAudio(urls) {
+  prewarmIfConverting().catch(() => { /* opportunistic */ });
 
-  // One mode read; consumed by pre-warm (immediately) and speculative
-  // transcode (after prefetch settles). Runs in parallel with fetches.
-  const modePromise = chrome.storage.sync.get({ mode: 'original' })
-    .then(({ mode }) => (mode === 'convert' || mode === 'both' ? mode : 'original'))
-    .catch(() => 'original');
-  modePromise.then(mode => {
-    if (mode === 'convert' || mode === 'both') {
-      prewarmFFmpeg().catch(() => { /* opportunistic */ });
-    }
-  });
-
-  // Single pass: clear tombstones (re-engagement), validate, and dedupe
-  // duplicate URLs / already-cached / already-inflight entries without
-  // allocating intermediate arrays.
-  /** @type {string[]} */
-  const todo = [];
   /** @type {Set<string>} */
-  const queued = new Set();
-  for (const i of items) {
-    const u = i?.url;
-    if (typeof u !== 'string') continue;
-    dismissedUrls.delete(u);
-    if (!isAllowedAudioUrl(u) || queued.has(u) || audioCache.has(u) || inflightPrefetches.has(u)) {
-      continue;
-    }
-    queued.add(u);
-    todo.push(u);
+  const todo = new Set();
+  for (const u of urls) {
+    if (typeof u !== 'string' || !isAllowedAudioUrl(u)) continue;
+    dismissedUrls.delete(u);  // re-engagement
+    todo.add(u);
   }
+  const queue = [...todo];
 
-  if (todo.length) {
-    // Shared cursor across workers: O(1) dequeue (vs Array.shift's O(n)).
-    let cursor = 0;
-    const workers = Array.from({ length: PREFETCH_CONCURRENCY }, async () => {
-      while (cursor < todo.length) {
-        const url = todo[cursor++];
-        if (!url) continue;
-        const controller = new AbortController();
-        /** @type {(value?: void) => void} */
-        let resolveDone = () => {};
-        const done = new Promise(r => { resolveDone = r; });
-        inflightPrefetches.set(url, { controller, done });
-        try {
-          const bytes = await fetchValidatedAudio(url, { signal: controller.signal });
-          addToCache(url, bytes);
-        } catch { /* per-URL best effort; one failure doesn't block others */ }
-        finally {
-          inflightPrefetches.delete(url);
-          resolveDone();
-        }
-      }
-    });
-    await Promise.allSettled(workers);
-    log(`[Background] Prefetch done. Cache: ${audioCache.size()} items, ${(audioCache.bytes() / 1024).toFixed(0)} KB`);
-  }
-
-  const top = items[0];
-  if (top && top.url && top.downloadName) {
-    const mode = await modePromise;
-    if (mode === 'convert' || mode === 'both') {
-      triggerSpeculativeTranscode(top.url, top.downloadName);
+  // Stop once this batch holds a full cache's worth: past that, every new
+  // file would evict one fetched earlier in the same batch, which sits higher
+  // in the panel. Real entries stay far below (fr/chat: 43 files, 3.2 MB).
+  let cursor = 0;
+  let batchBytes = 0;
+  const worker = async () => {
+    while (cursor < queue.length && batchBytes < PREFETCH_CACHE_MAX_BYTES) {
+      const bytes = await audioBytes(queue[cursor++]);
+      if (bytes) batchBytes += bytes.byteLength;
     }
-  }
+  };
+  await Promise.all(Array.from({ length: PREFETCH_CONCURRENCY }, worker));
+  log(`[Background] Prefetch done. Cache: ${audioCache.size()} items, ${(audioCache.bytes() / 1024).toFixed(0)} KB`);
 }
 
 // PANEL_DISMISSED: tombstone, abort, evict. Tombstone goes first so late-
-// landing work can't repopulate. Cache.delete() handles byte bookkeeping
-// and (for transcoded) blob revocation via onEvict.
+// landing bytes can't repopulate.
 //
 // Claimed URLs are skipped wholesale. Dismissal only ever means "stop doing
 // speculative work for me"; it is never a cancel for a download the user
-// asked for. Skipping the tombstone is the load-bearing part: with one set,
-// a transcode that finishes after this point gets refused by addTranscoded,
-// which revokes the very blob URL the convert path is about to hand to
-// chrome.downloads.
-/** @param {string[]} urls */
+// asked for, whose own fetch the abort would otherwise fail.
+/** @param {unknown[]} urls */
 function dismissUrls(urls) {
   for (const url of urls) {
     if (typeof url !== 'string') continue;
     if (claims.has(url)) continue;
     dismissUrl(url);
-    inflightPrefetches.get(url)?.controller.abort();
+    inflightFetches.get(url)?.controller.abort();
     audioCache.delete(url);
-    transcodedCache.delete(url);
   }
 }
 
@@ -532,53 +288,6 @@ function waitForDownloadComplete(downloadId, timeoutMs = DOWNLOAD_WAIT_TIMEOUT_M
   });
 }
 
-// Build chrome.downloads options for the two modes. Split out of the message
-// handler so it reads as claim -> build -> download -> wait -> release.
-
-/**
- * Convert mode. A cached WAV returns instantly; otherwise transcodeForUrl
- * shares any in-flight transcode or starts a fresh one. transcodedCache owns
- * the returned blob URL until the handler's claim release evicts it.
- * @param {string} url
- * @param {string} originalFilename
- * @param {string | undefined} folder
- * @returns {Promise<{ url: string, filename: string, saveAs: boolean }>}
- */
-async function convertDownloadOptions(url, originalFilename, folder) {
-  log('[Background] Converting:', originalFilename, folder ? `-> ${folder}/` : '');
-  const baseName = sanitizeFilename(convertedBaseName(originalFilename));
-  const { filename, blobUrl } = await transcodeForUrl(url, baseName);
-  return { url: blobUrl, filename: pathWithFolder(folder, filename), saveAs: false };
-}
-
-/**
- * Original mode. Routing every download through audioCache means
- * chrome.downloads only ever writes pre-validated bytes (URL allowlist +
- * Content-Type + size cap, all enforced inside ensureValidatedBytes);
- * chrome.downloads itself never issues a network fetch for audio, and the
- * data URL is just the handoff. The saved file's extension comes from
- * `filename`, not the data URL MIME.
- * @param {string} url
- * @param {string} originalFilename
- * @param {string | undefined} folder
- * @returns {Promise<{ url: string, filename: string, saveAs: boolean }>}
- */
-async function originalDownloadOptions(url, originalFilename, folder) {
-  const bytes = await ensureValidatedBytes(url);
-  if (!bytes) throw new Error('audio fetch failed');
-  log('[Background] Downloading original (data URL):', originalFilename, folder ? `-> ${folder}/` : '');
-  return {
-    url: `data:application/octet-stream;base64,${arrayBufferToBase64(bytes)}`,
-    // Clamps the trailing extension to an audio type before it hits disk
-    // (fetchValidatedAudio already confirmed the bytes are audio; this is
-    // belt and braces against an upstream mediatype slip round-tripping a
-    // deceptive .exe-suffixed name) and adds the `_raw` tag when the source
-    // is itself a WAV, so it can't collide with the conversion.
-    filename: pathWithFolder(folder, originalDownloadName(originalFilename)),
-    saveAs: false,
-  };
-}
-
 // Accept messages only from our own extension pages or content scripts on
 // HTTPS Wiktionary tabs. HTTP is rejected (downgrade defense).
 /** @param {any} sender */
@@ -608,7 +317,7 @@ chrome.runtime.onMessage.addListener(
 
   // Fire-and-forget; respond immediately, the network work is opportunistic.
   if (msg?.type === 'PREFETCH_AUDIO') {
-    prefetchAudio(Array.isArray(msg.items) ? msg.items : []);
+    prefetchAudio(Array.isArray(msg.urls) ? msg.urls : []);
     sendResponse({ ok: true });
     return false;
   }
@@ -621,14 +330,7 @@ chrome.runtime.onMessage.addListener(
 
   // Popup open == "download imminent"; pre-warm FFmpeg if mode requires it.
   if (msg?.type === 'POPUP_OPENED') {
-    (async () => {
-      try {
-        const { mode = 'original' } = await chrome.storage.sync.get({ mode: 'original' });
-        if (mode === 'convert' || mode === 'both') {
-          prewarmFFmpeg().catch(() => { /* opportunistic */ });
-        }
-      } catch { /* opportunistic */ }
-    })();
+    prewarmIfConverting().catch(() => { /* opportunistic */ });
     sendResponse({ ok: true });
     return false;
   }
@@ -666,17 +368,43 @@ chrome.runtime.onMessage.addListener(
   // where a click arrives after panel re-expand before PREFETCH_AUDIO lands.
   claims.retain(url);
   dismissedUrls.delete(url);
+  let release = () => {};
 
   (async () => {
-    const opts = mode === 'convert'
-      ? await convertDownloadOptions(url, originalFilename, folder)
-      : await originalDownloadOptions(url, originalFilename, folder);
+    // Both modes hand chrome.downloads bytes this worker already validated,
+    // so it never fetches audio itself. One fetch at most (joined or new),
+    // which keeps this inside AUDIO_FETCH_TIMEOUT_MS for the panel's budget.
+    const [bytes, rawSettings] = await Promise.all([
+      audioBytes(url),
+      chrome.storage.sync.get({ ...DEFAULT_OUTPUT_SETTINGS }).catch(() => DEFAULT_OUTPUT_SETTINGS),
+    ]);
+    if (!bytes) throw new Error('audio fetch failed');
+    const outputSettings = normalizeOutputSettings(rawSettings);
+    let source;
+    let filename;
+    if (mode === 'convert') {
+      const converted = await transcodeToWav(bytes, outputSettings);
+      release = converted.release;
+      source = converted.blobUrl;
+      filename = convertedDownloadName(originalFilename, outputSettings);
+    } else {
+      // The saved extension comes from the filename, which
+      // originalDownloadName clamps to an audio type and tags `_raw` when the
+      // source matches the converted output extension; the data URL's MIME plays no part.
+      source = `data:application/octet-stream;base64,${arrayBufferToBase64(bytes)}`;
+      filename = originalDownloadName(originalFilename, outputSettings);
+    }
+    log('[Background] Downloading', mode, filename, folder ? `-> ${folder}/` : '');
     // chrome.downloads.download resolves once the download is INITIATED
     // (returns the downloadId), not when the file actually lands. We then
     // wait for the terminal state so the panel only flips to "Downloaded"
     // when a file actually reached disk; user cancellations and policy
     // blocks become 'interrupted' and surface as a failure.
-    const downloadId = await chrome.downloads.download(opts);
+    const downloadId = await chrome.downloads.download({
+      url: source,
+      filename: pathWithFolder(folder, filename),
+      saveAs: false,
+    });
     if (typeof downloadId !== 'number') {
       throw new Error('download did not start');
     }
@@ -688,13 +416,8 @@ chrome.runtime.onMessage.addListener(
       sendResponse({ ok: false, error: error.message });
     },
   ).finally(() => {
-    // Last claim released: the transcoded WAV has served its purpose, so
-    // evict it now (onEvict revokes the blob URL in offscreen) and flush any
-    // blob URLs whose LRU eviction was deferred while this claim was active.
-    if (claims.release(url)) {
-      transcodedCache.delete(url);
-      flushDeferredRevokes(url);
-    }
+    release();  // Convert: offscreen revokes the WAV blob URL
+    claims.release(url);
   });
 
   return true; // Keep channel open for async response
@@ -702,16 +425,12 @@ chrome.runtime.onMessage.addListener(
 
 // Test-only cache introspection. Gated on globalThis.__WAD_TEST__, which
 // only the Playwright harness sets; pages can't reach it.
-/** @returns {{ cachedCount: number, cachedUrls: string[], totalBytes: number, transcodedCount: number, transcodedUrls: string[], transcodedBytes: number, transcodeInflight: string[] } | null} */
+/** @returns {{ cachedCount: number, cachedUrls: string[], totalBytes: number } | null} */
 globalThis._wadInspectAudioCache = () => {
   if (!globalThis.__WAD_TEST__) return null;
   return {
     cachedCount: audioCache.size(),
     cachedUrls: [...audioCache.keys()],
     totalBytes: audioCache.bytes(),
-    transcodedCount: transcodedCache.size(),
-    transcodedUrls: [...transcodedCache.keys()],
-    transcodedBytes: transcodedCache.bytes(),
-    transcodeInflight: [...transcodeInflight.keys()],
   };
 };

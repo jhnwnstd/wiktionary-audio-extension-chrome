@@ -1,11 +1,10 @@
 // Refcounted set of URLs with a user-initiated download in flight.
 //
 // PANEL_DISMISSED is a disengagement signal: it tombstones a URL, aborts its
-// prefetch, and evicts its caches so speculative work can't repopulate them.
-// None of that may touch a download the user explicitly asked for. Minimizing
-// the panel while a conversion runs is not a cancel, and tombstoning there
-// would make addTranscoded revoke the very blob URL the convert path is about
-// to hand to chrome.downloads.
+// in-flight fetch, and evicts its cached bytes so speculative work can't
+// repopulate them. None of that may touch a download the user explicitly
+// asked for. Minimizing the panel while a download runs is not a cancel, and
+// aborting there would fail the very fetch the download is waiting on.
 //
 // Refcounted rather than a plain Set because one URL can carry two concurrent
 // downloads: `both` mode fans out to an original and a convert request, and a
@@ -25,9 +24,8 @@ export function createDownloadClaims() {
 
     /**
      * Drop one claim. Returns true only when that was the last outstanding
-     * claim, which is the caller's cue to run post-download cleanup. An
-     * unbalanced release (no claim held) is a no-op and returns false, so a
-     * stray call can't trigger cleanup for someone else's download.
+     * claim. An unbalanced release (no claim held) is a no-op and returns
+     * false, so a stray call can't drop someone else's claim.
      * @param {string} url
      * @returns {boolean}
      */

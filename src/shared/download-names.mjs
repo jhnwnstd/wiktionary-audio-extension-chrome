@@ -14,9 +14,20 @@
 // disambiguate and no reason to churn the names users already have.
 
 import { AUDIO_EXT_RE } from './audio-info.mjs';
+import { DEFAULT_OUTPUT_SETTINGS, outputExtension, outputTag } from './output-settings.mjs';
 
-const WAV_EXT_RE = /\.wav$/i;
 const TRAILING_EXT_RE = /\.[^.]+$/;
+
+/**
+ * True when the clamped source filename already has the same extension as
+ * the configured converted output (e.g., WAV -> WAV, FLAC -> FLAC).
+ * @param {string} clamped
+ * @param {any} settings
+ */
+function collidesWithOutput(clamped, settings) {
+  const ext = outputExtension(settings);
+  return new RegExp(`\\.${ext}$`, 'i').test(clamped);
+}
 
 /**
  * Clamp a filename's trailing extension to an audio type. If the trailing
@@ -37,23 +48,27 @@ export function ensureAudioExtension(filename) {
 /**
  * Filename for an Original-mode download.
  * @param {unknown} filename  source filename, e.g. `english_water_Speaker.wav`
+ * @param {any} [settings]
  * @returns {string}
  */
-export function originalDownloadName(filename) {
+export function originalDownloadName(filename, settings = DEFAULT_OUTPUT_SETTINGS) {
   const clamped = ensureAudioExtension(filename);
-  return WAV_EXT_RE.test(clamped) ? clamped.replace(WAV_EXT_RE, '_raw.wav') : clamped;
+  if (!collidesWithOutput(clamped, settings)) return clamped;
+  const ext = outputExtension(settings);
+  return clamped.replace(new RegExp(`\\.${ext}$`, 'i'), `_raw.${ext}`);
 }
 
 /**
- * Base name, without extension, handed to offscreen for a Convert-mode
- * download; offscreen appends `.wav`. Shared by the click path and the
- * speculative transcode: they key the transcode cache by URL, so a name
- * computed two different ways would serve a click the wrong filename.
+ * Filename for a Convert-mode download.
  * @param {unknown} filename  source filename
+ * @param {any} [settings]
  * @returns {string}
  */
-export function convertedBaseName(filename) {
+export function convertedDownloadName(filename, settings = DEFAULT_OUTPUT_SETTINGS) {
   const clamped = ensureAudioExtension(filename);
-  const stem = clamped.replace(TRAILING_EXT_RE, '');
-  return WAV_EXT_RE.test(clamped) ? `${stem}_48k-mono` : stem;
+  const ext = outputExtension(settings);
+  const stem = clamped.replace(TRAILING_EXT_RE, '') || 'audio';
+  return collidesWithOutput(clamped, settings)
+    ? `${stem}_${outputTag(settings)}.${ext}`
+    : `${stem}.${ext}`;
 }

@@ -10,9 +10,6 @@ export default [
         ...globals.browser,
         ...globals.webextensions,
         chrome: "readonly",
-        FFmpeg: "readonly",
-        WebAssembly: "readonly",
-        importScripts: "readonly",
       }
     },
     rules: {
@@ -39,13 +36,13 @@ export default [
     // Module-syntax files (offscreen, background, all shared .mjs). The
     // content script stays scriptType because MV3 manifest content_scripts
     // can't declare module type.
-    files: ["src/offscreen.js", "src/background.js", "src/**/*.mjs"],
+    files: ["src/offscreen.js", "src/background.js", "src/popup.js", "src/**/*.mjs"],
     languageOptions: {
       sourceType: "module",
     }
   },
   {
-    files: ["tests/**/*.js"],
+    files: ["tests/**/*.js", "scripts/**/*.js"],
     languageOptions: {
       sourceType: "commonjs",
       globals: {
